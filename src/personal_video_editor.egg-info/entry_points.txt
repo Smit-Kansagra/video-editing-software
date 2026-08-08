@@ -1,0 +1,2 @@
+[console_scripts]
+personal-video-editor = personal_video_editor.__main__:main
