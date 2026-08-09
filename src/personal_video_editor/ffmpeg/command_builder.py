@@ -4,9 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from personal_video_editor.ffmpeg.graph_builder import build_filtergraph
+from personal_video_editor.ffmpeg.graph_builder import (
+    build_filtergraph_audit,
+    timeline_effect_pipeline,
+    timeline_segments,
+)
+from personal_video_editor.ffmpeg.multitrack_graph_builder import (
+    build_multitrack_audit,
+    collect_extra_inputs,
+)
 from personal_video_editor.models.edit_operation import EditOperation
 from personal_video_editor.models.project import ExportSettings
+from personal_video_editor.models.timeline import Timeline
 
 
 def resolve_resolution(export: ExportSettings, source_w: int, source_h: int) -> tuple[int, int]:
@@ -35,7 +44,74 @@ def build_render_command(
 ) -> list[str]:
     """Build the ffmpeg argument list to render the edited video."""
     target_w, target_h = resolve_resolution(export, source_w, source_h)
-    filtergraph = build_filtergraph(operations, target_w, target_h, duration_ms)
+    filtergraph, enabled_c, converted_c, missing_ids, op_map = build_filtergraph_audit(
+        operations, target_w, target_h, duration_ms
+    )
+
+    # Render verification: every enabled operation must reach FFmpeg. Stop and
+    # surface an error if any enabled operation failed to produce filters.
+    print("RENDER VERIFICATION")
+    print(f"Total operations: {len(operations)}")
+    print(f"Enabled: {enabled_c}")
+    print(f"Converted to filters: {converted_c}")
+    print(f"Missing: {len(missing_ids)}")
+    print("Operations sent to renderer:")
+    for op in operations:
+        info = op_map.get(op.id)
+        if not op.enabled:
+            print(f"- {op.scene_label or op.id}: (disabled, skipped)")
+        elif info is None:
+            print(f"- {op.scene_label or op.id}: MISSING (no filter generated)")
+        else:
+            vf = ", ".join(info["video"]) or "(trim only)"
+            af = ", ".join(info["audio"]) or "anull"
+            print(f"- {op.scene_label or op.id}: video=[{vf}] audio=[{af}]")
+
+    # Timeline compositing report: the exact boundary-split segments rendered.
+    print("TIMELINE COMPOSITING REPORT")
+    print("Original operations:")
+    for op in operations:
+        if (
+            op.enabled
+            and op.start_ms is not None
+            and op.end_ms is not None
+            and op.end_ms > op.start_ms
+        ):
+            print(f"{op.scene_label or op.id} {op.start_ms / 1000.0:g}-{op.end_ms / 1000.0:g}")
+    print("Generated segments:")
+    for start, end, active in timeline_segments(operations, duration_ms):
+        active_str = " + ".join(active) if active else "(no effects)"
+        if end is None:
+            print(f"{start / 1000.0:g}-end: {active_str}")
+        else:
+            print(f"{start / 1000.0:g}-{end / 1000.0:g}: {active_str}")
+    print(f"Total segments: {len(timeline_segments(operations, duration_ms))}")
+
+    # Effect pipeline audit: per-segment ordered effect execution.
+    print("EFFECT PIPELINE")
+    for idx, (start, end, effects) in enumerate(
+        timeline_effect_pipeline(operations, duration_ms), 1
+    ):
+        if end is None:
+            span = f"{start / 1000.0:g}-end sec"
+        else:
+            span = f"{start / 1000.0:g}-{end / 1000.0:g} sec"
+        print(f"Segment {idx}:")
+        print(span)
+        print("Effects:")
+        if not effects:
+            print("  (none)")
+        for i, (name, priority) in enumerate(effects, 1):
+            print(f"{i}. {name}")
+            print(f"   priority {priority}")
+        print()
+
+    if missing_ids:
+        raise ValueError(
+            "Render verification failed: "
+            f"{len(missing_ids)} enabled operation(s) did not produce FFmpeg "
+            f"filters: {', '.join(missing_ids)}"
+        )
 
     cmd = [
         str(ffmpeg_path),
@@ -50,6 +126,70 @@ def build_render_command(
         if duration_ms is not None:
             # Cap the overall output at the source duration so stray trailing
             # frames from tpad/zoompan don't extend the video.
+            cmd += ["-t", f"{duration_ms / 1000.0:.3f}"]
+
+    codec = "libx264" if not export.hardware_acceleration else "h264_nvenc"
+    cmd += [
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-c:v", codec,
+        "-preset", "medium",
+        "-crf", str(export.crf),
+        "-c:a", "aac",
+        "-b:a", export.audio_bitrate,
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(output),
+    ]
+    return cmd
+
+
+def build_multitrack_render_command(
+    ffmpeg_path: Path,
+    main_source: Path,
+    output: Path,
+    timeline: Timeline,
+    export: ExportSettings,
+    source_w: int = 1920,
+    source_h: int = 1080,
+    duration_ms: int | None = None,
+) -> list[str]:
+    """Build the ffmpeg argument list to render a multi-track timeline.
+
+    Adds an extra ``-i`` (with ``-loop 1`` for images) per track-owned source,
+    then maps the composited ``[vout]``/``[aout]``. The legacy
+    :func:`build_render_command` is untouched, so single-track rendering and the
+    existing render-verification tests are unaffected.
+    """
+    target_w, target_h = resolve_resolution(export, source_w, source_h)
+    graph, enabled_c, converted_c, missing_ids, op_map, extra = build_multitrack_audit(
+        timeline, target_w, target_h, duration_ms
+    )
+
+    print("MULTI-TRACK RENDER VERIFICATION")
+    print(f"Tracks: {len(timeline.tracks)}  Enabled ops: {enabled_c}  Converted: {converted_c}")
+    for track in timeline.tracks:
+        print(
+            f"- [{track.type.value}] {track.name}: "
+            f"{len(track.operations)} op(s) enabled={track.enabled} source={track.source_path or 'main'}"
+        )
+    if missing_ids:
+        raise ValueError(
+            "Multi-track render verification failed: "
+            f"{len(missing_ids)} operation(s) did not produce FFmpeg filters: "
+            f"{', '.join(missing_ids)}"
+        )
+
+    cmd = [str(ffmpeg_path), "-y", "-progress", "pipe:1", "-nostats"]
+    cmd += ["-i", str(main_source)]
+    for spec in extra:  # order matches [{n}:v] / [{n}:a] labels in the graph
+        if spec.get("loop"):
+            cmd += ["-loop", "1"]
+        cmd += ["-i", spec["path"]]
+
+    if graph:
+        cmd += ["-filter_complex", graph]
+        if duration_ms is not None:
             cmd += ["-t", f"{duration_ms / 1000.0:.3f}"]
 
     codec = "libx264" if not export.hardware_acceleration else "h264_nvenc"

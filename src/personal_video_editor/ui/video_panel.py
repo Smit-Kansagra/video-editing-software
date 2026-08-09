@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QStackedLayout,
 )
 from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
@@ -25,11 +26,14 @@ class VideoPanel(QWidget):
     duration_changed = Signal(int)  # ms
     playback_state_changed = Signal(bool)  # is_playing
     playback_error = Signal(str, str)  # (source_path, error_message)
+    seek_requested = Signal(int)  # ms - UI wants a software-processed preview frame
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._video_path: Optional[Path] = None
+        self._preview_engine = None
+        self._preview_mode = False
         
         # Initialize Qt Multimedia Player elements
         self.player = QMediaPlayer()
@@ -65,6 +69,15 @@ class VideoPanel(QWidget):
         self.video_widget.setObjectName("videoWidget")
         self.video_stack.addWidget(self.video_widget)
         self.player.setVideoOutput(self.video_widget)
+
+        # Software-processed preview frame (index 2). Shown on seek so the user
+        # sees the exact frame the effect pipeline renders, matching export.
+        self.preview_label = QLabel()
+        self.preview_label.setObjectName("previewFrame")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setScaledContents(True)
+        self.preview_label.setStyleSheet("background-color: #000000;")
+        self.video_stack.addWidget(self.preview_label)
 
         # Show placeholder initially
         self.video_stack.setCurrentIndex(0)
@@ -251,6 +264,25 @@ class VideoPanel(QWidget):
         self.duration_label.setText("00:00.000")
         self.seek_slider.setValue(0)
 
+    def show_processed_frame(self, qimage: QImage) -> None:
+        """Display a software-processed preview frame (overrides the player)."""
+        self.preview_label.setPixmap(QPixmap.fromImage(qimage))
+        self.video_stack.setCurrentIndex(2)
+
+    def show_video_playback(self) -> None:
+        """Return to the QVideoWidget playback layer."""
+        self.video_stack.setCurrentIndex(1)
+
+    def attach_preview_engine(self, engine) -> None:
+        """Give the panel the effect-playback engine to drive during play."""
+        self._preview_engine = engine
+
+    def set_preview_mode(self, enabled: bool) -> None:
+        """Enable/disable software-processed frame display during playback."""
+        self._preview_mode = enabled
+        if not enabled:
+            self.show_video_playback()
+
     def toggle_play(self) -> None:
         """Toggle between play and pause states."""
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -276,6 +308,17 @@ class VideoPanel(QWidget):
         self.seek_slider.setValue(position)
         self.time_label.setText(self._format_time(position))
         self.position_changed.emit(position)
+        state = self.player.playbackState()
+        # While playing in preview mode, stream the frame for this position.
+        if (
+            self._preview_mode
+            and self._preview_engine is not None
+            and state == QMediaPlayer.PlaybackState.PlayingState
+        ):
+            self._preview_engine.request_frame(position)
+        # While paused, a position change is a seek -> ask for a processed frame.
+        elif state == QMediaPlayer.PlaybackState.PausedState:
+            self.seek_requested.emit(position)
 
     def _on_player_duration_changed(self, duration: int) -> None:
         """Handle internal player duration update."""
@@ -288,6 +331,20 @@ class VideoPanel(QWidget):
         is_playing = state == QMediaPlayer.PlaybackState.PlayingState
         self.play_button.setText("⏸" if is_playing else "▶")
         self.playback_state_changed.emit(is_playing)
+        if is_playing:
+            if self._preview_mode and self._preview_engine is not None:
+                # Stay on the processed-frame layer and stream frames from the
+                # engine (the hidden player provides audio + the clock).
+                self._preview_engine.resume()
+                self._preview_engine.request_frame(self.player.position())
+                if self.video_stack.currentIndex() != 2:
+                    self.video_stack.setCurrentIndex(2)
+            else:
+                # Plain playback: show the live player layer.
+                self.show_video_playback()
+        else:
+            if self._preview_engine is not None:
+                self._preview_engine.pause()
 
     def _on_player_error(self, error: QMediaPlayer.Error, error_string: str) -> None:
         """Emit a playback error so the app can fall back to a proxy."""

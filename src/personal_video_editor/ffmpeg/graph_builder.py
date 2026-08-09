@@ -7,15 +7,22 @@ concatenates the segments back into a single timeline.
 
 from __future__ import annotations
 
+import logging
+
+from typing import Any
+
 from personal_video_editor.effects.registry import get_registry
 from personal_video_editor.models.edit_operation import EditOperation
 from personal_video_editor.utils.time_utils import format_seconds
 
+logger = logging.getLogger(__name__)
+
 
 class _SpanOp:
     """Lightweight stand-in for an EditOperation exposing the fields that the
-    per-segment chain builders read. Used to re-enter clips with a clamped
-    (possibly overlap-trimmed) time span without rebuilding the model."""
+    per-segment chain builders read. Used to re-enter a (possibly overlap-merged)
+    segment with combined effects and a clamped time span without rebuilding the
+    model."""
 
     __slots__ = (
         "start_ms",
@@ -99,43 +106,118 @@ def build_audio_segment_chain(op: EditOperation, index: int) -> str:
     return ",".join(parts) + f"[a{index}]"
 
 
-def build_filtergraph(
+def _is_renderable(op: EditOperation) -> bool:
+    """An operation is renderable only if enabled and has a positive span."""
+    return (
+        op.enabled
+        and op.start_ms is not None
+        and op.end_ms is not None
+        and op.end_ms > op.start_ms
+    )
+
+
+def _segment_intervals(
+    enabled: list[EditOperation],
+    duration_ms: int | None,
+) -> list[tuple[int, int | None, list[EditOperation]]]:
+    """Split the timeline at every operation boundary.
+
+    Produces non-overlapping intervals that exactly cover the source. Each
+    interval is ``(start_ms, end_ms, active_ops)`` where ``active_ops`` are the
+    operations active across the whole interval.
+
+    Because every interval is bounded by the union of all operation start/end
+    points, each operation is either fully active in an interval or absent from
+    it — enabling true time-range compositing (an effect applies only where its
+    operation is active, not for the whole merged span).
+
+    ``end_ms`` is ``None`` for the final open-ended trailing region when the
+    source duration is unknown.
+    """
+    if not enabled:
+        return []
+
+    boundaries: set[int] = {0}
+    for op in enabled:
+        boundaries.add(op.start_ms)
+        boundaries.add(op.end_ms)
+    if duration_ms is not None:
+        boundaries.add(duration_ms)
+    boundaries = sorted(boundaries)
+
+    intervals: list[tuple[int, int | None, list[EditOperation]]] = []
+    for i in range(len(boundaries) - 1):
+        s, e = boundaries[i], boundaries[i + 1]
+        if e <= s:
+            continue
+        active = [op for op in enabled if op.start_ms <= s and op.end_ms >= e]
+        intervals.append((s, e, active))
+
+    # When the source duration is unknown, keep trailing unedited footage by
+    # extending an open-ended plain interval after the last operation.
+    if duration_ms is None:
+        intervals.append((boundaries[-1], None, []))
+
+    return intervals
+
+
+def _merge_visual_effects(ops: list[EditOperation]) -> list[Any]:
+    return [ve for op in ops for ve in op.visual_effects]
+
+
+def _merge_audio_effects(ops: list[EditOperation]) -> list[Any]:
+    return [ae for op in ops for ae in op.audio_effects]
+
+
+def build_filtergraph_audit(
     operations: list[EditOperation],
     target_w: int = 1920,
     target_h: int = 1080,
     duration_ms: int | None = None,
-) -> str:
-    """Build the full -filter_complex string for the enabled operations.
+) -> tuple[str, int, int, list[str], dict[str, dict]]:
+    """Build the filter graph and report per-operation filter coverage.
 
-    Produces a complete output timeline: unmarked portions of the source pass
-    through untouched, while each annotated range becomes an edited segment
-    inserted in place. The result is the full source video (same length, edits
-    applied in their original positions), not a montage of clips.
+    Returns ``(filtergraph, enabled_count, converted_count, missing_ids, op_map)``:
 
-    duration_ms (optional) bounds the final pass-through span so a trailing
-    zero-length fragment is never produced for an edit ending at the source's
-    end.
-
-    Returns an empty string when there are no enabled segments (meaning the
-    renderer should fall back to a plain transcode).
+    - ``enabled_count``: renderable enabled operations received.
+    - ``converted_count``: operations that actually produced FFmpeg filters.
+    - ``missing_ids``: enabled operations that produced no filter (should be []).
+    - ``op_map[op.id]``: dict with ``scene_label``/``start_ms``/``end_ms`` plus the
+      ``video``/``audio`` filter fragments generated for that operation.
     """
     enabled = sorted(
-        (
-            op
-            for op in operations
-            if op.enabled
-            and op.start_ms is not None
-            and op.end_ms is not None
-            and op.end_ms > op.start_ms
-        ),
+        (op for op in operations if _is_renderable(op)),
         key=lambda o: o.start_ms,
     )
     if not enabled:
-        return ""
+        return "", 0, 0, [], {}
+
+    registry = get_registry()
+    op_map: dict[str, dict] = {}
+    for op in enabled:
+        video_frags, audio_frags = registry.effects_for_operation(op)
+        op_map[op.id] = {
+            "scene_label": op.scene_label or op.id,
+            "start_ms": op.start_ms,
+            "end_ms": op.end_ms,
+            "video": video_frags,
+            "audio": audio_frags,
+        }
+        logger.debug(
+            "Operation %s (%s): [%d-%d] visual=%s audio=%s",
+            op.id,
+            op.scene_label,
+            op.start_ms,
+            op.end_ms,
+            [v.effect_type for v in op.visual_effects],
+            [a.effect_type for a in op.audio_effects],
+        )
+
+    intervals = _segment_intervals(enabled, duration_ms)
+    placed_ids = {o.id for _, _, active in intervals for o in active}
 
     chains: list[str] = []
     concat_inputs: list[str] = []
-    cursor_ms = 0  # end of the last emitted span in source time
 
     def add_plain_span(start_ms: int, end_ms: int | None) -> None:
         """Append an untouched pass-through span covering [start_ms, end_ms)."""
@@ -155,43 +237,97 @@ def build_filtergraph(
         seg += 1
 
     seg = 0  # input-pair index for the concat filter
-    for op in enabled:
-        start = max(op.start_ms, cursor_ms)
-        end = op.end_ms
-        if end <= cursor_ms:
-            continue  # fully overlaps previous span
-        if start > cursor_ms:
-            add_plain_span(cursor_ms, start)  # untouched gap before this edit
-
-        # Drop-in placeholder with the (clamped) span so the existing
-        # segment chain builders stay untouched.
+    for start, end, active in intervals:
+        if end is None:
+            # Open-ended trailing pass-through (source duration unknown).
+            add_plain_span(start, None)
+            continue
+        # One segment per timeline interval; only the operations active in this
+        # interval contribute effects (true time-range compositing).
         span = _SpanOp(
             start_ms=start,
             end_ms=end,
-            visual_effects=op.visual_effects,
-            audio_effects=op.audio_effects,
-            preserve_segment_duration=op.preserve_segment_duration,
+            visual_effects=_merge_visual_effects(active),
+            audio_effects=_merge_audio_effects(active),
+            preserve_segment_duration=any(o.preserve_segment_duration for o in active),
         )
         chains.append(build_video_segment_chain(span, seg, target_w, target_h))
         chains.append(build_audio_segment_chain(span, seg))
         concat_inputs.append(f"[v{seg}][a{seg}]")
         seg += 1
-        cursor_ms = end
-
-    # Append a final pass-through span so the rest of the source (after the
-    # last edit) is preserved. Bound it by the known source duration so a span
-    # cannot be requested past the end (or produce an empty fragment).
-    add_plain_span(cursor_ms, duration_ms if duration_ms is not None else None)
 
     n = len(concat_inputs)
     chains.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vout][aout]")
-    return ";".join(chains)
+
+    missing_ids = [op.id for op in enabled if op.id not in placed_ids]
+    return ";".join(chains), len(enabled), len(enabled) - len(missing_ids), missing_ids, op_map
+
+
+def build_filtergraph(
+    operations: list[EditOperation],
+    target_w: int = 1920,
+    target_h: int = 1080,
+    duration_ms: int | None = None,
+) -> str:
+    """Build the full -filter_complex string for the enabled operations.
+
+    Returns an empty string when there are no enabled segments (meaning the
+    renderer should fall back to a plain transcode).
+    """
+    filtergraph, *_ = build_filtergraph_audit(operations, target_w, target_h, duration_ms)
+    return filtergraph
+
+
+def timeline_segments(
+    operations: list[EditOperation],
+    duration_ms: int | None = None,
+) -> list[tuple[int, int | None, list[str]]]:
+    """Return the compositing segments for reporting.
+
+    Each entry is ``(start_ms, end_ms, [active operation labels])``. This is the
+    exact split the filter graph is built from, useful for the timeline
+    compositing report shown before rendering.
+    """
+    enabled = sorted(
+        (op for op in operations if _is_renderable(op)),
+        key=lambda o: o.start_ms,
+    )
+    return [
+        (s, e, [op.scene_label or op.id for op in active])
+        for s, e, active in _segment_intervals(enabled, duration_ms)
+    ]
+
+
+def timeline_effect_pipeline(
+    operations: list[EditOperation],
+    duration_ms: int | None = None,
+) -> list[tuple[int, int | None, list[tuple[str, int]]]]:
+    """Return the per-segment effect pipeline for reporting.
+
+    Each entry is ``(start_ms, end_ms, [(effect_type, priority), ...])`` where the
+    effects are deduplicated and ordered by priority (the order they execute in
+    the filter chain).
+    """
+    registry = get_registry()
+    enabled = sorted(
+        (op for op in operations if _is_renderable(op)),
+        key=lambda o: o.start_ms,
+    )
+    result: list[tuple[int, int | None, list[tuple[str, int]]]] = []
+    for start, end, active in _segment_intervals(enabled, duration_ms):
+        seen: set[str] = set()
+        effects: list[tuple[str, int]] = []
+        for op in active:
+            for ve in op.visual_effects:
+                if ve.effect_type in seen:
+                    continue
+                seen.add(ve.effect_type)
+                effects.append((ve.effect_type, registry.priority_for(ve.effect_type)))
+        effects.sort(key=lambda e: e[1])
+        result.append((start, end, effects))
+    return result
 
 
 def segment_count(operations: list[EditOperation]) -> int:
     """Count enabled operations with valid timestamps."""
-    return sum(
-        1
-        for op in operations
-        if op.enabled and op.start_ms is not None and op.end_ms is not None
-    )
+    return sum(1 for op in operations if _is_renderable(op))

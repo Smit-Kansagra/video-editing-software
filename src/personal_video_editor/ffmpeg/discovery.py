@@ -6,7 +6,10 @@ from typing import Optional, Tuple
 def check_executable(path: str) -> bool:
     """Check if an executable runs and returns version info."""
     try:
-        result = subprocess.run([path, "-version"], capture_output=True, text=True, check=True)
+        result = subprocess.run(
+            [path, "-version"], capture_output=True, text=True, check=True,
+            encoding="utf-8", errors="replace",
+        )
         return "version" in result.stdout.lower()
     except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
         return False

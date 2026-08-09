@@ -33,6 +33,7 @@ class TimelineWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._operations: list[dict] = []
+        self._tracks: Optional[list[dict]] = None
         self._playhead_ms: int = 0
         self._duration_ms: int = 0
         self._zoom: float = 1.0
@@ -46,6 +47,12 @@ class TimelineWidget(QWidget):
     # ── Public API ──────────────────────────────────────────────────────
     def set_operations(self, operations: list[dict]) -> None:
         self._operations = operations
+        self._tracks = None  # single-track view (legacy)
+        self.update()
+
+    def set_tracks(self, track_data: list[dict]) -> None:
+        """Render one lane per track (multi-track view, STEP 5 data support)."""
+        self._tracks = track_data
         self.update()
 
     def set_duration(self, duration_ms: int) -> None:
@@ -74,7 +81,10 @@ class TimelineWidget(QWidget):
 
         # Time ruler
         self._draw_ruler(painter)
-        self._draw_operations(painter)
+        if self._tracks is not None:
+            self._draw_tracks(painter)
+        else:
+            self._draw_operations(painter)
         self._draw_playhead(painter)
 
     def _draw_ruler(self, painter: QPainter) -> None:
@@ -103,28 +113,54 @@ class TimelineWidget(QWidget):
             if start is None or end is None:
                 continue
             y = self._top_margin + 12 + row * (self._row_h + 4)
-            x1 = self._ms_to_x(start)
-            x2 = self._ms_to_x(end)
-            if x2 < self._left_margin or x1 > self.width():
-                continue
-
-            color = self._color_for(op)
-            rect = QRectF(x1, y, max(x2 - x1, 3), self._row_h)
-            painter.setPen(QPen(QColor("#0D1117"), 1))
-            painter.setBrush(QBrush(color))
-            painter.drawRoundedRect(rect, 4, 4)
-
-            # Scene label
-            painter.setPen(QPen(QColor("#E6EDF3"), 1))
-            painter.setFont(QFont("Segoe UI", 8))
-            painter.drawText(rect.adjusted(6, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter,
-                             op.get("scene_label", ""))
-
-            # Drag handles
-            painter.setBrush(QBrush(QColor("#F0F6FC")))
-            painter.drawRect(QRectF(x1 - 2, y + self._row_h // 2 - 6, 4, 12))
-            painter.drawRect(QRectF(x2 - 2, y + self._row_h // 2 - 6, 4, 12))
+            self._draw_op_bar(painter, op, y)
             row += 1
+
+    def _draw_tracks(self, painter: QPainter) -> None:
+        """Draw one lane per track (multi-track view)."""
+        lane_h = self._row_h + 4
+        y = self._top_margin + 12
+        for track in self._tracks:
+            # Track label in the left gutter.
+            painter.setPen(QPen(QColor("#8B949E"), 1))
+            painter.setFont(QFont("Segoe UI", 7))
+            label = track.get("name") or track.get("type", "")
+            painter.drawText(4, y + self._row_h // 2, label)
+            for op in track.get("operations", []):
+                start = parse_time_to_ms(op.get("start", ""))
+                end = parse_time_to_ms(op.get("end", ""))
+                if start is None or end is None:
+                    continue
+                self._draw_op_bar(painter, op, y)
+            y += lane_h
+
+    def _draw_op_bar(self, painter: QPainter, op: dict, y: float) -> None:
+        """Draw a single operation's range bar centered on row ``y``."""
+        start = parse_time_to_ms(op.get("start", ""))
+        end = parse_time_to_ms(op.get("end", ""))
+        if start is None or end is None:
+            return
+        x1 = self._ms_to_x(start)
+        x2 = self._ms_to_x(end)
+        if x2 < self._left_margin or x1 > self.width():
+            return
+
+        color = self._color_for(op)
+        rect = QRectF(x1, y, max(x2 - x1, 3), self._row_h)
+        painter.setPen(QPen(QColor("#0D1117"), 1))
+        painter.setBrush(QBrush(color))
+        painter.drawRoundedRect(rect, 4, 4)
+
+        # Scene label
+        painter.setPen(QPen(QColor("#E6EDF3"), 1))
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.drawText(rect.adjusted(6, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter,
+                         op.get("scene_label", ""))
+
+        # Drag handles
+        painter.setBrush(QBrush(QColor("#F0F6FC")))
+        painter.drawRect(QRectF(x1 - 2, y + self._row_h // 2 - 6, 4, 12))
+        painter.drawRect(QRectF(x2 - 2, y + self._row_h // 2 - 6, 4, 12))
 
     def _color_for(self, op: dict) -> QColor:
         if self._overlaps(op):

@@ -2,8 +2,9 @@
 
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import Qt, QSettings, QUrl
-from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
+from PySide6.QtGui import QAction, QKeySequence, QDesktopServices, QImage
 from PySide6.QtWidgets import (
     QMainWindow,
     QSplitter,
@@ -15,11 +16,22 @@ from PySide6.QtWidgets import (
 )
 
 from personal_video_editor.ffmpeg.discovery import find_ffmpeg_binaries
-from personal_video_editor.parser.edit_plan_parser import parse_edit_plan, to_card_dict
+from personal_video_editor.parser.edit_plan_parser import (
+    card_dict_to_edit_operation,
+    to_card_dict,
+)
+from personal_video_editor.services.timeline_migration import (
+    migrate_operations_to_timeline,
+    timeline_ui_data,
+)
+from personal_video_editor.utils.time_utils import format_ms
 from personal_video_editor.services.asset_library import AssetLibrary
 from personal_video_editor.services.export_manager import default_output_path
 from personal_video_editor.services.project_manager import ProjectManager
 from personal_video_editor.services.preview_manager import PreviewManager
+from personal_video_editor.services.effect_processor import EffectProcessor
+from personal_video_editor.services.preview_frame_provider import PreviewFrameProvider
+from personal_video_editor.services.preview_playback_engine import PreviewPlaybackEngine
 from personal_video_editor.ui.video_panel import VideoPanel
 from personal_video_editor.ui.edit_plan_panel import EditPlanPanel
 from personal_video_editor.ui.export_dialog import ExportDialog
@@ -55,6 +67,10 @@ class MainWindow(QMainWindow):
         self._using_proxy = False
         self._loaded_source = ""
         self._card_models: list[EditOperation] = []
+
+        self._effect_processor: EffectProcessor | None = None
+        self._frame_provider: PreviewFrameProvider | None = None
+        self._playback_engine: PreviewPlaybackEngine | None = None
 
         self._init_ui()
         self._load_settings()
@@ -132,6 +148,13 @@ class MainWindow(QMainWindow):
         self.edit_panel.parse_completed.connect(self.on_plan_parsed)
         self.edit_panel.operation_preview_clicked.connect(self.on_preview_operation)
 
+        # Keep the canonical model in lock-step with every card-level change so
+        # the renderer always consumes exactly what the user sees in the panel.
+        self.edit_panel.operation_toggled.connect(self._on_operation_changed)
+        self.edit_panel.operation_deleted.connect(self._on_operation_changed)
+        self.edit_panel.operation_duplicated.connect(self._on_operation_changed)
+        self.edit_panel.operation_edit_clicked.connect(self._on_operation_changed)
+
         # Video panel
         self.video_panel.video_dropped.connect(self._load_video)
         self.video_panel.playback_error.connect(self._on_playback_error)
@@ -140,7 +163,10 @@ class MainWindow(QMainWindow):
         self.video_panel.download_button.clicked.connect(self.on_download)
         self.video_panel.open_folder_button.clicked.connect(self.on_open_export_folder)
         self.video_panel.position_changed.connect(self.video_panel.timeline.set_playhead)
+        self.video_panel.seek_requested.connect(self._render_software_preview)
+        self.video_panel.playback_state_changed.connect(self._on_preview_playback_state)
         self.video_panel.timeline.playhead_moved.connect(self._on_timeline_seek)
+        self.video_panel.timeline.range_changed.connect(self._on_operation_range_changed)
 
     # ── Status / FFmpeg ─────────────────────────────────────────────────
     def set_status(self, message: str, timeout_ms: int = 5000) -> None:
@@ -293,10 +319,9 @@ class MainWindow(QMainWindow):
 
     # ── Plan parsing → timeline ─────────────────────────────────────────
     def on_plan_parsed(self, card_dicts: list[dict]) -> None:
-        text = self.edit_panel.get_edit_text()
-        self._card_models = parse_edit_plan(text)
-        self.video_panel.timeline.set_operations(card_dicts)
-        self.project_manager.project.operations = self._card_models
+        # The panel has already stored the parsed cards in operations_list;
+        # rebuild all model/timeline/project state from that single source.
+        self._sync_panel_state_to_project()
         self.set_status(f"Parsed {len(card_dicts)} edit(s)")
 
     # ── Project save/load ───────────────────────────────────────────────
@@ -321,7 +346,10 @@ class MainWindow(QMainWindow):
             card_dicts = [to_card_dict(op) for op in project.operations]
             self._card_models = project.operations
             self.edit_panel.populate_cards(card_dicts)
-            self.video_panel.timeline.set_operations(card_dicts)
+            if project.timeline.tracks:
+                self.video_panel.timeline.set_tracks(timeline_ui_data(project.timeline))
+            else:
+                self.video_panel.timeline.set_operations(card_dicts)
             if project.source_video_path and Path(project.source_video_path).exists():
                 self._load_video(project.source_video_path)
             elif project.video_metadata.duration_ms:
@@ -350,12 +378,41 @@ class MainWindow(QMainWindow):
         self.project_path = file_path
         self.on_save_project()
 
-    def _sync_operations_from_panel(self) -> None:
-        """Re-parse current panel state into the project's operation list."""
-        text = self.edit_panel.get_edit_text()
-        if text.strip():
-            self._card_models = parse_edit_plan(text)
+    def _sync_panel_state_to_project(self) -> None:
+        """Rebuild model, timeline, and project state from the canonical panel list.
+
+        The EditPlanPanel.operations_list is the single source of truth for what
+        the user sees (cards + timeline + enabled/disabled state). Converting it
+        into EditOperation models (rather than re-parsing the raw text) guarantees
+        the renderer consumes exactly the visible edit plan.
+        """
+        card_dicts = list(self.edit_panel.operations_list)
+        self._card_models = [card_dict_to_edit_operation(c) for c in card_dicts]
+        self.video_panel.timeline.set_operations(card_dicts)
         self.project_manager.project.operations = self._card_models
+        # Keep the multi-track timeline in sync with the canonical panel state.
+        self.project_manager.project.timeline = migrate_operations_to_timeline(
+            self._card_models, self.project_manager.project.video_metadata.duration_ms
+        )
+        if self._playback_engine is not None:
+            self._playback_engine.operations = self._card_models
+
+    def _sync_operations_from_panel(self) -> None:
+        """Backwards-compatible alias: sync the canonical panel state to the model."""
+        self._sync_panel_state_to_project()
+
+    def _on_operation_changed(self, *_args) -> None:
+        """Card-level change (toggle/delete/duplicate/edit): refresh model state."""
+        self._sync_panel_state_to_project()
+
+    def _on_operation_range_changed(self, op_id: str, start_ms: int, end_ms: int) -> None:
+        """A timeline range was dragged: push the new range back into the panel list."""
+        for card in self.edit_panel.operations_list:
+            if card.get("id") == op_id:
+                card["start"] = format_ms(start_ms)
+                card["end"] = format_ms(end_ms)
+                break
+        self._sync_panel_state_to_project()
 
     # ── SFX / Settings / Export dialogs ─────────────────────────────────
     def on_sfx_library(self) -> None:
@@ -388,8 +445,10 @@ class MainWindow(QMainWindow):
     def _render(self, output: Path) -> None:
         if not self._require_ffmpeg():
             return
-        if not self._card_models:
-            self._sync_operations_from_panel()
+        # Always sync from the panel so the renderer matches the visible plan,
+        # even if _card_models already has content (it may be stale).
+        self._sync_operations_from_panel()
+        self._log_render_plan()
 
         meta = self.project_manager.project.video_metadata
         self.last_output_path = output
@@ -416,6 +475,19 @@ class MainWindow(QMainWindow):
         self._render_worker.finished_ok.connect(self._on_render_finished)
         self._render_worker.failed.connect(self._on_render_failed)
         self._render_worker.start()
+
+    def _log_render_plan(self) -> None:
+        """Debug: print the exact plan that will be handed to the renderer."""
+        enabled = [op for op in self._card_models if op.enabled]
+        disabled = [op for op in self._card_models if not op.enabled]
+        print("RENDER PLAN VALIDATION")
+        print(f"Visible operations: {len(self.edit_panel.operations_list)}")
+        print(f"Enabled operations: {len(enabled)}")
+        print(f"Disabled operations: {len(disabled)}")
+        print("Operations sent to renderer:")
+        for i, op in enumerate(enabled, 1):
+            name = op.scene_label or op.id
+            print(f"{i}. {name}")
 
     def _on_render_progress(self, value: float) -> None:
         self.video_panel.progress_bar.setValue(int(value * 100))
@@ -503,6 +575,85 @@ class MainWindow(QMainWindow):
     # ── Timeline sync ───────────────────────────────────────────────────
     def _on_timeline_seek(self, ms: int) -> None:
         self.video_panel.player.setPosition(ms)
+        self._render_software_preview(ms)
+
+    # ── Software preview (Phase 5) ────────────────────────────────────
+    @staticmethod
+    def _pil_to_qimage(pil_image) -> QImage:
+        """Convert a PIL RGB image to a QImage (RGB888)."""
+        data = np.asarray(pil_image, dtype=np.uint8)  # H x W x 3
+        h, w, _ = data.shape
+        return QImage(data.data, w, h, data.strides[0], QImage.Format.Format_RGB888).copy()
+
+    def _ensure_preview_engine(self) -> bool:
+        """Lazily create the effect processor + frame provider. True when ready."""
+        if not self.video_path or not self.ffmpeg_path:
+            return False
+        if self._effect_processor is None:
+            self._effect_processor = EffectProcessor()
+            self._frame_provider = PreviewFrameProvider(Path(self.ffmpeg_path))
+        return True
+
+    def _render_software_preview(self, ms: int) -> None:
+        """Decode the source frame at 'ms', apply active effects, show the result.
+
+        Falls back to the normal QVideoWidget when no effects are active at the
+        timestamp (so plain footage still plays through the player).
+        """
+        if not self._ensure_preview_engine():
+            return
+        ops = self._card_models or []
+        try:
+            active, skipped = self._effect_processor.active_effects_at(ms, ops)
+        except Exception:  # noqa: BLE001 - preview must never crash the UI
+            return
+        if not active:
+            self.video_panel.show_video_playback()
+            return
+        self._effect_processor.audit(ms, active, skipped)
+        try:
+            # Map the preview time to the source time through the effects' op.
+            primary = active[0].op
+            src_t = self._effect_processor.source_timestamp_ms(ms, primary)
+            frame = self._frame_provider.decode_frame(Path(self.video_path), src_t)
+            processed = self._effect_processor.process_frame(frame, ms, ops)
+            self.video_panel.show_processed_frame(self._pil_to_qimage(processed))
+        except Exception as exc:  # noqa: BLE001
+            self.video_panel.show_video_playback()
+            self.set_status(f"Preview unavailable: {exc}", 5000)
+
+    # ── Effect playback (Phase 6) ────────────────────────────────────
+    def _ensure_playback_engine(self) -> bool:
+        """Lazily create the effect-playback engine. True when ready."""
+        if not self.video_path or not self.ffmpeg_path:
+            return False
+        if self._playback_engine is None:
+            engine = PreviewPlaybackEngine(
+                Path(self.ffmpeg_path),
+                Path(self.video_path),
+                self._card_models or [],
+            )
+            engine.frame_ready.connect(self.video_panel.show_processed_frame)
+            self._playback_engine = engine
+            self.video_panel.attach_preview_engine(engine)
+            engine.start()
+        else:
+            self._playback_engine.operations = self._card_models or []
+            self._playback_engine.set_source(Path(self.video_path))
+        return True
+
+    def _on_preview_playback_state(self, is_playing: bool) -> None:
+        """Decide between raw QMediaPlayer playback and effect playback."""
+        if not self._ensure_playback_engine():
+            return
+        if is_playing:
+            preview_mode = self._playback_engine.has_effects()
+            self.video_panel.set_preview_mode(preview_mode)
+            if preview_mode:
+                self._playback_engine.resume()
+                self._playback_engine.request_frame(self.video_panel.player.position())
+        else:
+            self._playback_engine.pause()
 
     # ── Menu stubs ──────────────────────────────────────────────────────
     def on_undo(self) -> None:

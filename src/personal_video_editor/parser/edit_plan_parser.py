@@ -18,8 +18,9 @@ from personal_video_editor.parser.instruction_parser import (
     parse_instruction_pair,
     parse_visual_instruction,
 )
+from personal_video_editor.services.keyframe_engine import timeline_keyframe_data
 from personal_video_editor.parser.timestamp_parser import parse_timestamp_line
-from personal_video_editor.utils.time_utils import format_ms
+from personal_video_editor.utils.time_utils import format_ms, parse_time_to_ms
 
 
 def split_blocks(text: str) -> list[list[str]]:
@@ -151,8 +152,17 @@ def to_card_dict(op: EditOperation) -> dict:
         "scene_label": op.scene_label,
         "raw_visual": op.raw_visual_instruction,
         "raw_audio": op.raw_audio_instruction,
-        "visual_effects": [v.effect_type for v in op.visual_effects],
-        "audio_effects": [a.effect_type for a in op.audio_effects],
+        "visual_effects": [
+            {"effect_type": v.effect_type, "parameters": dict(v.parameters or {})}
+            for v in op.visual_effects
+        ],
+        # Timeline keyframe marker data (STEP 6). Pure data for the timeline to
+        # render ``◆──◆──◆`` markers; ignored by card_dict_to_edit_operation.
+        "keyframes": timeline_keyframe_data(op),
+        "audio_effects": [
+            {"effect_type": a.effect_type, "parameters": dict(a.parameters or {})}
+            for a in op.audio_effects
+        ],
         "preserve_duration": op.preserve_segment_duration,
         "speed": speed,
         "hold": hold,
@@ -160,3 +170,67 @@ def to_card_dict(op: EditOperation) -> dict:
         "status": op.status,
         "warning_messages": op.warning_messages,
     }
+
+
+def _card_effect(item: dict | str) -> tuple[str, dict]:
+    """Normalize a card effect entry (dict or legacy string) to (effect_type, params)."""
+    if isinstance(item, dict):
+        return item.get("effect_type", ""), dict(item.get("parameters", {}) or {})
+    return item, {}
+
+
+def card_dict_to_edit_operation(card: dict) -> EditOperation:
+    """Inverse of :func:`to_card_dict`.
+
+    Rebuild an EditOperation from a card dict, which is the canonical UI state.
+    Every effect's parameters are carried through verbatim (``{"effect_type",
+    "parameters"}`` entries), so custom parameters survive the round-trip.
+    Legacy string-form entries (older saved cards) are still accepted, and the
+    flattened ``speed``/``hold`` keys are re-applied only as a fallback when the
+    corresponding effect was not already materialized with parameters.
+    """
+    import re as _re
+
+    def _factor(value: str | None) -> float | None:
+        m = _re.search(r"(\d+\.?\d*)", value) if value else None
+        return float(m.group(1)) if m else None
+
+    speed_factor = _factor(card.get("speed", ""))
+    visual_effects: list[VisualEffect] = [
+        VisualEffect(effect_type=name, parameters=params)
+        for name, params in (_card_effect(v) for v in card.get("visual_effects", []))
+        if name
+    ]
+
+    # Legacy fallback: a speed/hold parsed from raw text that was never
+    # materialized as an effect entry must still survive the round-trip.
+    if speed_factor is not None and not any(
+        v.effect_type in ("Speed Ramp", "Speed Up", "Slow Motion") for v in visual_effects
+    ):
+        visual_effects.append(VisualEffect(effect_type="Speed Ramp", parameters={"factor": speed_factor}))
+
+    hold_seconds = _factor(card.get("hold", ""))
+    if hold_seconds is not None and not any(v.effect_type == "Hold Frame" for v in visual_effects):
+        visual_effects.append(VisualEffect(effect_type="Hold Frame", parameters={"seconds": hold_seconds}))
+
+    audio_effects = [
+        AudioEffect(effect_type=name, parameters=params)
+        for name, params in (_card_effect(a) for a in card.get("audio_effects", []))
+        if name
+    ]
+
+    return EditOperation(
+        id=card.get("id", "op_0"),
+        enabled=bool(card.get("enabled", True)),
+        start_ms=parse_time_to_ms(card.get("start", "")) or 0,
+        end_ms=parse_time_to_ms(card.get("end", "")) or 0,
+        scene_label=card.get("scene_label", ""),
+        raw_visual_instruction=card.get("raw_visual", ""),
+        raw_audio_instruction=card.get("raw_audio", ""),
+        visual_effects=visual_effects,
+        audio_effects=audio_effects,
+        preserve_segment_duration=bool(card.get("preserve_duration", False)),
+        inferred_fields=list(card.get("inferred_fields", [])),
+        status=card.get("status", "valid"),
+        warning_messages=list(card.get("warning_messages", [])),
+    )

@@ -24,6 +24,9 @@ VISUAL_EFFECT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "Warm Color Grade": ("warm color grade", "warmer grade", "color grade"),
     "Reflection Enhancement": ("reflection",),
     "Speed Up": ("speed up",),
+    "Brightness": ("brightness", "brighten", "brighter"),
+    "Contrast": ("contrast",),
+    "Text Overlay": ("text overlay", "text", "caption", "title", "subtitle"),
 }
 
 AUDIO_EFFECT_KEYWORDS: dict[str, tuple[str, ...]] = {

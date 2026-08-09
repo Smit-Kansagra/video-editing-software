@@ -48,4 +48,4 @@ def test_to_card_dict_shape():
     assert card["start"] == "05:00.000"
     assert card["end"] == "05:10.000"
     assert card["status"] == "valid"
-    assert card["visual_effects"] == ["Gentle Zoom"]
+    assert card["visual_effects"] == [{"effect_type": "Gentle Zoom", "parameters": {}}]

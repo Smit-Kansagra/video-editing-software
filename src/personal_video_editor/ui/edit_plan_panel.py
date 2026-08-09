@@ -72,6 +72,21 @@ class EditCardWidget(QFrame):
         self.data = operation_data
         self._init_ui()
 
+    @staticmethod
+    def _effect_names(effects: list) -> str:
+        """Render effect entries (dict {effect_type, parameters} or legacy string)."""
+        names = []
+        for e in effects:
+            if isinstance(e, dict):
+                name = e.get("effect_type", "")
+                params = e.get("parameters") or {}
+                if params:
+                    name += f" {params}"
+                names.append(name)
+            else:
+                names.append(str(e))
+        return ", ".join(n for n in names if n)
+
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -137,7 +152,7 @@ class EditCardWidget(QFrame):
         details_layout.setSpacing(4)
 
         if self.data["visual_effects"] or self.data["raw_visual"]:
-            vis_txt = ", ".join(self.data["visual_effects"]) if self.data["visual_effects"] else self.data["raw_visual"]
+            vis_txt = self._effect_names(self.data["visual_effects"]) if self.data["visual_effects"] else self.data["raw_visual"]
             if self.data["speed"]:
                 vis_txt += f" ({self.data['speed']})"
             if self.data["hold"]:
@@ -150,7 +165,7 @@ class EditCardWidget(QFrame):
             details_layout.addWidget(vis_lbl)
 
         if self.data["audio_effects"] or self.data["raw_audio"]:
-            aud_txt = ", ".join(self.data["audio_effects"]) if self.data["audio_effects"] else self.data["raw_audio"]
+            aud_txt = self._effect_names(self.data["audio_effects"]) if self.data["audio_effects"] else self.data["raw_audio"]
             aud_lbl = QLabel(f"<b>Audio:</b> {aud_txt}")
             aud_lbl.setStyleSheet("color: #BC8CFF; font-size: 9.5pt;")
             aud_lbl.setWordWrap(True)
