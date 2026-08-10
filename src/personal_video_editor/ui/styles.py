@@ -1,20 +1,20 @@
 """Dark theme QSS stylesheet for the Personal AI Video Editor."""
 
 # Color constants
-BG_DARKEST = "#0D1117"
-BG_DARK = "#161B22"
-BG_MEDIUM = "#1C2333"
-BG_CARD = "#21262D"
-ACCENT_BLUE = "#58A6FF"
+BG_DARKEST = "#121212"
+BG_DARK = "#1B1B1B"
+BG_MEDIUM = "#262626"
+BG_CARD = "#2B2B2B"
+ACCENT_BLUE = "#4CC2FF"
 ACCENT_GREEN = "#3FB950"
 ACCENT_ORANGE = "#D29922"
 ACCENT_RED = "#F85149"
 ACCENT_PURPLE = "#BC8CFF"
-TEXT_PRIMARY = "#E6EDF3"
-TEXT_SECONDARY = "#8B949E"
-TEXT_MUTED = "#484F58"
-BORDER = "#30363D"
-BORDER_HOVER = "#58A6FF"
+TEXT_PRIMARY = "#E8E8E8"
+TEXT_SECONDARY = "#A2A2A2"
+TEXT_MUTED = "#5D5D5D"
+BORDER = "#383838"
+BORDER_HOVER = "#4CC2FF"
 
 def get_dark_stylesheet() -> str:
     """Return the complete dark theme QSS stylesheet."""
@@ -454,4 +454,180 @@ def get_dark_stylesheet() -> str:
         background: none;
         width: 0px;
     }}
+
+    /* Professional NLE workspace chrome */
+    QWidget {{
+        font-family: "Segoe UI", Arial, sans-serif;
+        font-size: 9pt;
+    }}
+
+    QWidget#editorRoot {{
+        background-color: #151515;
+    }}
+
+    QFrame#workspaceBar {{
+        background-color: #202020;
+        border-bottom: 1px solid #090909;
+        min-height: 44px;
+        max-height: 44px;
+    }}
+
+    QLabel#brandMark {{
+        background-color: #5F39C6;
+        color: white;
+        font-weight: 800;
+        font-size: 10pt;
+        border-radius: 3px;
+        qproperty-alignment: AlignCenter;
+    }}
+
+    QLabel#projectTitle {{
+        color: #D5D5D5;
+        font-weight: 600;
+    }}
+
+    QPushButton#workspaceTab {{
+        background: transparent;
+        border: none;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        color: #969696;
+        min-height: 40px;
+        padding: 0 13px;
+        font-weight: 600;
+    }}
+
+    QPushButton#workspaceTab:hover {{ color: #E8E8E8; }}
+    QPushButton#workspaceTab:checked {{
+        color: #FFFFFF;
+        border-bottom: 2px solid #4CC2FF;
+    }}
+
+    QPushButton#quickExportButton {{
+        background-color: #5F39C6;
+        color: white;
+        border: none;
+        border-radius: 3px;
+        padding: 5px 14px;
+        font-weight: 600;
+    }}
+
+    QPushButton#quickExportButton:hover {{ background-color: #7350D2; }}
+
+    QFrame#toolRail {{
+        background-color: #1D1D1D;
+        border-right: 1px solid #090909;
+        min-width: 44px;
+        max-width: 44px;
+    }}
+
+    QPushButton#toolButton {{
+        background: transparent;
+        color: #BDBDBD;
+        border: 1px solid transparent;
+        border-radius: 3px;
+        padding: 0;
+        font-weight: 700;
+    }}
+
+    QPushButton#toolButton:hover {{ background: #333333; color: white; }}
+    QPushButton#toolButton:checked {{
+        background: #333333;
+        color: #4CC2FF;
+        border-color: #474747;
+    }}
+
+    QFrame#panelHeader {{
+        background-color: #242424;
+        border-bottom: 1px solid #0D0D0D;
+        min-height: 31px;
+        max-height: 31px;
+    }}
+
+    QFrame#panelHeader QLabel {{
+        color: #D0D0D0;
+        font-size: 8pt;
+        font-weight: 700;
+    }}
+
+    QFrame#panelHeader QLabel#panelMeta {{
+        color: #808080;
+        font-weight: 400;
+    }}
+
+    QFrame#transportBar {{
+        background-color: #202020;
+        border-top: 1px solid #333333;
+        border-bottom: 1px solid #090909;
+    }}
+
+    QFrame#transportBar QPushButton {{
+        background: transparent;
+        border: none;
+        color: #D7D7D7;
+        padding: 3px 5px;
+    }}
+
+    QFrame#transportBar QPushButton:hover {{ background: #353535; }}
+
+    QLabel#dropPlaceholder {{
+        color: #808080;
+        font-size: 12pt;
+        font-weight: 600;
+        letter-spacing: 1px;
+    }}
+
+    QFrame#videoDisplayFrame {{
+        background-color: #050505;
+        border: none;
+        border-radius: 0;
+    }}
+
+    QFrame#timelineFrame {{
+        background-color: #171717;
+        border: none;
+        border-radius: 0;
+        border-top: 1px solid #080808;
+    }}
+
+    QScrollBar#timelineScrollBar:horizontal {{
+        background-color: #111111;
+        height: 13px;
+        margin: 1px 4px 3px 60px;
+        border-top: 1px solid #292929;
+    }}
+
+    QScrollBar#timelineScrollBar::handle:horizontal {{
+        background-color: #555555;
+        min-width: 36px;
+        border-radius: 4px;
+    }}
+
+    QScrollBar#timelineScrollBar::handle:horizontal:hover {{
+        background-color: #4CC2FF;
+    }}
+
+    QPlainTextEdit#instructionEditor {{
+        margin: 0 8px;
+        background-color: #171717;
+        border: 1px solid #3B3B3B;
+        border-radius: 2px;
+    }}
+
+    QScrollArea#cardScrollArea {{
+        margin: 0 8px;
+        border: 1px solid #303030;
+        border-radius: 2px;
+    }}
+
+    QFrame#cardFrame {{
+        background-color: #282828;
+        border: 1px solid #393939;
+        border-radius: 2px;
+    }}
+
+    QFrame#cardFrame:hover {{ border-color: #5A5A5A; }}
+
+    QSplitter::handle {{ background-color: #090909; }}
+    QSplitter::handle:hover {{ background-color: #4CC2FF; }}
     """

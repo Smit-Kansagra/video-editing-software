@@ -61,6 +61,14 @@ class FFmpegRunner:
         if self._process.returncode != 0:
             raise FFmpegRunError(f"FFmpeg exited with code {self._process.returncode}")
 
+        # FFmpeg's last `out_time_ms` update is not guaranteed to be equal to
+        # the requested output duration.  In particular, muxing/finalizing an
+        # MP4 may happen after the final progress packet.  Always finish the
+        # UI progress sequence when the process has exited successfully rather
+        # than leaving it at the last reported value (commonly ~70%).
+        if on_progress:
+            on_progress(1.0)
+
     def cancel(self) -> None:
         """Cancel the running FFmpeg process (terminate -> timeout -> kill)."""
         self._cancelled.set()

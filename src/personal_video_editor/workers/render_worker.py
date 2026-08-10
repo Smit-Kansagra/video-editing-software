@@ -31,11 +31,13 @@ class RenderWorker(QThread):
         source_w: int = 1920,
         source_h: int = 1080,
         duration_ms: int | None = None,
+        sfx_mappings: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self._runner: FFmpegRunner | None = None
         self._build = lambda: build_render_command(
-            ffmpeg_path, source, output, operations, export, source_w, source_h, duration_ms
+            ffmpeg_path, source, output, operations, export, source_w, source_h,
+            duration_ms, sfx_mappings
         )
 
     def run(self) -> None:

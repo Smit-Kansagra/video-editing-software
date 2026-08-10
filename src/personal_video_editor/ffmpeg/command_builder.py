@@ -41,8 +41,15 @@ def build_render_command(
     source_w: int = 1920,
     source_h: int = 1080,
     duration_ms: int | None = None,
+    sfx_mappings: dict[str, str] | None = None,
 ) -> list[str]:
-    """Build the ffmpeg argument list to render the edited video."""
+    """Build the ffmpeg argument list to render the edited video.
+
+    When ``sfx_mappings`` is supplied, every enabled audio effect is resolved
+    to its mapped local file, delayed to the operation start, trimmed to the
+    operation range, and mixed over the video's original audio.  ``None``
+    preserves the legacy graph-only behaviour for API compatibility.
+    """
     target_w, target_h = resolve_resolution(export, source_w, source_h)
     filtergraph, enabled_c, converted_c, missing_ids, op_map = build_filtergraph_audit(
         operations, target_w, target_h, duration_ms
@@ -113,6 +120,26 @@ def build_render_command(
             f"filters: {', '.join(missing_ids)}"
         )
 
+    sfx_inputs: list[tuple[Path, EditOperation, object]] = []
+    if sfx_mappings is not None:
+        missing_sfx: set[str] = set()
+        for op in operations:
+            if not op.enabled or op.end_ms <= op.start_ms:
+                continue
+            for effect in op.audio_effects:
+                raw_path = sfx_mappings.get(effect.effect_type, "")
+                path = Path(raw_path) if raw_path else None
+                if path is None or not path.is_file():
+                    missing_sfx.add(effect.effect_type)
+                else:
+                    sfx_inputs.append((path, op, effect))
+        if missing_sfx:
+            names = ", ".join(sorted(missing_sfx))
+            raise ValueError(
+                f"Missing SFX file mapping(s): {names}. "
+                "Open Edit > SFX Library and choose an audio file for each effect."
+            )
+
     cmd = [
         str(ffmpeg_path),
         "-y",
@@ -120,6 +147,30 @@ def build_render_command(
         "-nostats",
         "-i", str(source),
     ]
+
+    for path, _op, _effect in sfx_inputs:
+        cmd += ["-i", str(path)]
+
+    audio_output = "[aout]"
+    if sfx_inputs:
+        sfx_chains: list[str] = []
+        sfx_labels: list[str] = []
+        for index, (_path, op, effect) in enumerate(sfx_inputs, 1):
+            span_s = (op.end_ms - op.start_ms) / 1000.0
+            volume = max(0.0, float(getattr(effect, "parameters", {}).get("volume", 1.0)))
+            label = f"[sfx{index}]"
+            sfx_labels.append(label)
+            sfx_chains.append(
+                f"[{index}:a]atrim=start=0:duration={span_s:.3f},"
+                f"asetpts=PTS-STARTPTS,volume={volume:.3f},"
+                f"adelay={op.start_ms}:all=1{label}"
+            )
+        sfx_chains.append(
+            f"[aout]{''.join(sfx_labels)}"
+            f"amix=inputs={len(sfx_labels) + 1}:normalize=0:duration=first[audiofinal]"
+        )
+        filtergraph = ";".join([filtergraph, *sfx_chains])
+        audio_output = "[audiofinal]"
 
     if filtergraph:
         cmd += ["-filter_complex", filtergraph]
@@ -131,7 +182,7 @@ def build_render_command(
     codec = "libx264" if not export.hardware_acceleration else "h264_nvenc"
     cmd += [
         "-map", "[vout]",
-        "-map", "[aout]",
+        "-map", audio_output,
         "-c:v", codec,
         "-preset", "medium",
         "-crf", str(export.crf),

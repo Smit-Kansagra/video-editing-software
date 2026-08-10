@@ -82,6 +82,11 @@ class PreviewPlaybackEngine(QThread):
             for op in self.operations
         )
 
+    def has_effects_at(self, pos_ms: int) -> bool:
+        """Return whether a processed preview is needed at this position."""
+        active, _ = self._processor.active_effects_at(pos_ms, self.operations)
+        return bool(active)
+
     # ── Controls (thread-safe) ───────────────────────────────────────
     def request_frame(self, pos_ms: int) -> None:
         """Feed the latest player position; the worker drops stale positions."""
@@ -125,6 +130,10 @@ class PreviewPlaybackEngine(QThread):
         self._cache.clear()
         self._cache_keys.clear()
 
+    def uses_source(self, source: Path) -> bool:
+        """Return whether the engine is already decoding this source."""
+        return self._source == source
+
     def shutdown(self) -> None:
         self._stop = True
 
@@ -137,11 +146,13 @@ class PreviewPlaybackEngine(QThread):
         while not self._stop:
             self._mutex.lock()
             pos = self._pending_pos
-            active = self._active
             self._pending_pos = -1
             self._mutex.unlock()
 
-            if not active or pos < 0:
+            # A pending position can also be a one-shot paused seek.  Process
+            # it even when continuous playback is inactive so decoding never
+            # has to fall back to the GUI thread.
+            if pos < 0:
                 self.msleep(8)
                 continue
 

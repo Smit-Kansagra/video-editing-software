@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-import numpy as np
 from PySide6.QtCore import Qt, QSettings, QUrl
-from PySide6.QtGui import QAction, QKeySequence, QDesktopServices, QImage
+from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QMainWindow,
     QSplitter,
@@ -13,6 +13,12 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
     QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QFrame,
+    QButtonGroup,
 )
 
 from personal_video_editor.ffmpeg.discovery import find_ffmpeg_binaries
@@ -29,8 +35,6 @@ from personal_video_editor.services.asset_library import AssetLibrary
 from personal_video_editor.services.export_manager import default_output_path
 from personal_video_editor.services.project_manager import ProjectManager
 from personal_video_editor.services.preview_manager import PreviewManager
-from personal_video_editor.services.effect_processor import EffectProcessor
-from personal_video_editor.services.preview_frame_provider import PreviewFrameProvider
 from personal_video_editor.services.preview_playback_engine import PreviewPlaybackEngine
 from personal_video_editor.ui.video_panel import VideoPanel
 from personal_video_editor.ui.edit_plan_panel import EditPlanPanel
@@ -68,8 +72,6 @@ class MainWindow(QMainWindow):
         self._loaded_source = ""
         self._card_models: list[EditOperation] = []
 
-        self._effect_processor: EffectProcessor | None = None
-        self._frame_provider: PreviewFrameProvider | None = None
         self._playback_engine: PreviewPlaybackEngine | None = None
 
         self._init_ui()
@@ -77,19 +79,88 @@ class MainWindow(QMainWindow):
         self._connect_signals()
 
     def _init_ui(self) -> None:
-        self.setWindowTitle("Personal AI Video Editor")
-        self.setMinimumSize(1000, 700)
+        self.setWindowTitle("Cutline — Video Editor")
+        self.setMinimumSize(1180, 760)
+        self.resize(1480, 900)
 
-        # Central widget: horizontal splitter
+        root = QWidget()
+        root.setObjectName("editorRoot")
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        workspace_bar = QFrame()
+        workspace_bar.setObjectName("workspaceBar")
+        workspace_layout = QHBoxLayout(workspace_bar)
+        workspace_layout.setContentsMargins(14, 0, 12, 0)
+        workspace_layout.setSpacing(2)
+        brand = QLabel("CL")
+        brand.setObjectName("brandMark")
+        brand.setFixedSize(30, 30)
+        workspace_layout.addWidget(brand)
+        project_title = QLabel("  Untitled Project")
+        project_title.setObjectName("projectTitle")
+        workspace_layout.addWidget(project_title)
+        workspace_layout.addStretch()
+        self.workspace_group = QButtonGroup(self)
+        for name in ("Import", "Edit", "Color", "Audio", "Export"):
+            button = QPushButton(name)
+            button.setObjectName("workspaceTab")
+            button.setCheckable(True)
+            button.setChecked(name == "Edit")
+            self.workspace_group.addButton(button)
+            workspace_layout.addWidget(button)
+        workspace_layout.addStretch()
+        self.quick_export_btn = QPushButton("Quick Export")
+        self.quick_export_btn.setObjectName("quickExportButton")
+        workspace_layout.addWidget(self.quick_export_btn)
+        root_layout.addWidget(workspace_bar)
+
+        content = QWidget()
+        content_layout = QHBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        tool_rail = QFrame()
+        tool_rail.setObjectName("toolRail")
+        tool_layout = QVBoxLayout(tool_rail)
+        tool_layout.setContentsMargins(5, 10, 5, 8)
+        tool_layout.setSpacing(5)
+        self.tool_group = QButtonGroup(self)
+        for index, (label, tip) in enumerate((("V", "Selection tool (V)"), ("C", "Razor tool (C)"), ("T", "Type tool (T)"), ("H", "Hand tool (H)"), ("Z", "Zoom tool (Z)"))):
+            button = QPushButton(label)
+            button.setObjectName("toolButton")
+            button.setCheckable(True)
+            button.setChecked(index == 0)
+            button.setToolTip(tip)
+            button.setFixedSize(34, 34)
+            self.tool_group.addButton(button)
+            tool_layout.addWidget(button)
+        tool_layout.addStretch()
+        media_btn = QPushButton("+")
+        media_btn.setObjectName("toolButton")
+        media_btn.setToolTip("Import media (Ctrl+I)")
+        media_btn.setFixedSize(34, 34)
+        media_btn.clicked.connect(self.on_import_video)
+        tool_layout.addWidget(media_btn)
+        content_layout.addWidget(tool_rail)
+
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setObjectName("mainSplitter")
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(2)
 
         self.video_panel = VideoPanel(self)
         self.edit_panel = EditPlanPanel(self)
 
         self.splitter.addWidget(self.video_panel)
         self.splitter.addWidget(self.edit_panel)
-        self.setCentralWidget(self.splitter)
+        self.splitter.setStretchFactor(0, 4)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([1080, 360])
+        content_layout.addWidget(self.splitter, 1)
+        root_layout.addWidget(content, 1)
+        self.setCentralWidget(root)
 
         self._create_menus()
         self._create_status_bar()
@@ -140,6 +211,7 @@ class MainWindow(QMainWindow):
         self.set_status("Ready")
 
     def _connect_signals(self) -> None:
+        self.quick_export_btn.clicked.connect(self.on_export)
         # Edit panel
         self.edit_panel.save_project_btn.clicked.connect(self.on_save_project)
         self.edit_panel.load_project_btn.clicked.connect(self.on_open_project)
@@ -206,16 +278,18 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geometry)
         else:
             self.resize(1500, 900)
-        splitter_state = settings.value("splitter_state")
+        # v2 uses the wider program-monitor / compact inspector composition.
+        # A separate key prevents a legacy 50/50 layout from overriding it.
+        splitter_state = settings.value("splitter_state_editor_v1")
         if splitter_state is not None:
             self.splitter.restoreState(splitter_state)
         else:
-            self.splitter.setSizes([900, 600])
+            self.splitter.setSizes([1040, 400])
 
     def closeEvent(self, event) -> None:
         settings = QSettings("PersonalVideoEditor", "MainWindow")
         settings.setValue("geometry", self.saveGeometry())
-        settings.setValue("splitter_state", self.splitter.saveState())
+        settings.setValue("splitter_state_editor_v1", self.splitter.saveState())
         self.project_manager.autosave()
 
         # Gracefully stop any running workers to avoid thread-destroyed warnings.
@@ -228,6 +302,10 @@ class MainWindow(QMainWindow):
                     except Exception:  # noqa: BLE001
                         pass
                 worker.wait(3000)
+
+        if self._playback_engine is not None and self._playback_engine.isRunning():
+            self._playback_engine.shutdown()
+            self._playback_engine.wait(3000)
 
         super().closeEvent(event)
 
@@ -390,6 +468,7 @@ class MainWindow(QMainWindow):
         self._card_models = [card_dict_to_edit_operation(c) for c in card_dicts]
         self.video_panel.timeline.set_operations(card_dicts)
         self.project_manager.project.operations = self._card_models
+        self.project_manager.project.sfx_mappings = self.asset_library.mappings()
         # Keep the multi-track timeline in sync with the canonical panel state.
         self.project_manager.project.timeline = migrate_operations_to_timeline(
             self._card_models, self.project_manager.project.video_metadata.duration_ms
@@ -416,7 +495,9 @@ class MainWindow(QMainWindow):
 
     # ── SFX / Settings / Export dialogs ─────────────────────────────────
     def on_sfx_library(self) -> None:
-        SfxLibraryDialog(self.asset_library, self).exec()
+        if SfxLibraryDialog(self.asset_library, self).exec():
+            self.project_manager.project.sfx_mappings = self.asset_library.mappings()
+            self.set_status("SFX Library mappings saved.", 4000)
 
     def on_settings(self) -> None:
         SettingsDialog(self.project_manager.project.settings, self).exec()
@@ -468,6 +549,7 @@ class MainWindow(QMainWindow):
             source_w=meta.width or 1920,
             source_h=meta.height or 1080,
             duration_ms=meta.duration_ms or None,
+            sfx_mappings=self.asset_library.mappings(),
         )
         self._render_worker.progress.connect(self._on_render_progress)
         self._render_worker.stage.connect(self._on_render_stage)
@@ -578,51 +660,38 @@ class MainWindow(QMainWindow):
         self._render_software_preview(ms)
 
     # ── Software preview (Phase 5) ────────────────────────────────────
-    @staticmethod
-    def _pil_to_qimage(pil_image) -> QImage:
-        """Convert a PIL RGB image to a QImage (RGB888)."""
-        data = np.asarray(pil_image, dtype=np.uint8)  # H x W x 3
-        h, w, _ = data.shape
-        return QImage(data.data, w, h, data.strides[0], QImage.Format.Format_RGB888).copy()
-
-    def _ensure_preview_engine(self) -> bool:
-        """Lazily create the effect processor + frame provider. True when ready."""
-        if not self.video_path or not self.ffmpeg_path:
-            return False
-        if self._effect_processor is None:
-            self._effect_processor = EffectProcessor()
-            self._frame_provider = PreviewFrameProvider(Path(self.ffmpeg_path))
-        return True
-
     def _render_software_preview(self, ms: int) -> None:
         """Decode the source frame at 'ms', apply active effects, show the result.
 
         Falls back to the normal QVideoWidget when no effects are active at the
         timestamp (so plain footage still plays through the player).
         """
-        if not self._ensure_preview_engine():
+        if not self._ensure_playback_engine():
             return
-        ops = self._card_models or []
         try:
-            active, skipped = self._effect_processor.active_effects_at(ms, ops)
+            has_effects = self._playback_engine.has_effects_at(ms)
         except Exception:  # noqa: BLE001 - preview must never crash the UI
             return
-        if not active:
+        if not has_effects:
             self.video_panel.show_video_playback()
             return
-        self._effect_processor.audit(ms, active, skipped)
-        try:
-            # Map the preview time to the source time through the effects' op.
-            primary = active[0].op
-            src_t = self._effect_processor.source_timestamp_ms(ms, primary)
-            frame = self._frame_provider.decode_frame(Path(self.video_path), src_t)
-            processed = self._effect_processor.process_frame(frame, ms, ops)
-            self.video_panel.show_processed_frame(self._pil_to_qimage(processed))
-        except Exception as exc:  # noqa: BLE001
-            self.video_panel.show_video_playback()
-            self.set_status(f"Preview unavailable: {exc}", 5000)
+        # The engine accepts one-shot requests while paused and drops stale
+        # requests during rapid scrubbing, keeping the GUI responsive.
+        self._playback_engine.request_frame(ms)
 
     # ── Effect playback (Phase 6) ────────────────────────────────────
+    def _on_preview_frame_ready(self, _pos_ms: int, qimage) -> None:
+        """Slot for the playback engine's ``(timestamp, QImage)`` signal."""
+        # A paused seek may finish after playback has already resumed.  Never
+        # let that stale still frame cover the live QVideoWidget, otherwise
+        # audio continues while the picture appears frozen.
+        if (
+            qimage is not None
+            and self.video_panel.player.playbackState()
+            != QMediaPlayer.PlaybackState.PlayingState
+        ):
+            self.video_panel.show_processed_frame(qimage)
+
     def _ensure_playback_engine(self) -> bool:
         """Lazily create the effect-playback engine. True when ready."""
         if not self.video_path or not self.ffmpeg_path:
@@ -633,25 +702,28 @@ class MainWindow(QMainWindow):
                 Path(self.video_path),
                 self._card_models or [],
             )
-            engine.frame_ready.connect(self.video_panel.show_processed_frame)
+            engine.frame_ready.connect(self._on_preview_frame_ready)
             self._playback_engine = engine
             self.video_panel.attach_preview_engine(engine)
             engine.start()
         else:
             self._playback_engine.operations = self._card_models or []
-            self._playback_engine.set_source(Path(self.video_path))
+            source = Path(self.video_path)
+            if not self._playback_engine.uses_source(source):
+                self._playback_engine.set_source(source)
         return True
 
     def _on_preview_playback_state(self, is_playing: bool) -> None:
-        """Decide between raw QMediaPlayer playback and effect playback."""
+        """Keep playback fluid and reserve processed frames for paused seeks."""
         if not self._ensure_playback_engine():
             return
         if is_playing:
-            preview_mode = self._playback_engine.has_effects()
-            self.video_panel.set_preview_mode(preview_mode)
-            if preview_mode:
-                self._playback_engine.resume()
-                self._playback_engine.request_frame(self.video_panel.player.position())
+            # The native player owns moving playback.  Software effects are
+            # still shown on paused seeks and in rendered exports, but must not
+            # replace the video with a decode-bound still-image stream.
+            self._playback_engine.pause()
+            self.video_panel.set_preview_mode(False)
+            self.video_panel.show_video_playback()
         else:
             self._playback_engine.pause()
 

@@ -1,6 +1,7 @@
 """Video Player Panel implementation for Personal AI Video Editor."""
 
 from pathlib import Path
+from typing import Optional
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -12,8 +13,10 @@ from PySide6.QtWidgets import (
     QComboBox,
     QProgressBar,
     QStackedLayout,
+    QSplitter,
+    QScrollBar,
 )
-from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtCore import Qt, Signal, QUrl, QSize
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -27,6 +30,10 @@ class VideoPanel(QWidget):
     playback_state_changed = Signal(bool)  # is_playing
     playback_error = Signal(str, str)  # (source_path, error_message)
     seek_requested = Signal(int)  # ms - UI wants a software-processed preview frame
+
+    def minimumSizeHint(self) -> QSize:
+        """Keep the monitor usable without letting transport controls dominate the splitter."""
+        return QSize(640, 560)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -46,10 +53,33 @@ class VideoPanel(QWidget):
     def _init_ui(self) -> None:
         # Main layout of the panel
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 10, 10, 10)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(2, 2, 2, 0)
+        main_layout.setSpacing(0)
 
-        # 1. Video Display Container (Stacked Layout for Placeholder vs. Real Video Widget)
+        # Let the preview and its lower editing controls be resized without
+        # affecting the right-hand edit-plan panel.
+        self.video_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.video_splitter.setObjectName("videoPanelSplitter")
+        self.video_splitter.setChildrenCollapsible(False)
+        self.video_splitter.setHandleWidth(8)
+        main_layout.addWidget(self.video_splitter, stretch=1)
+
+        # 1. Program monitor
+        monitor_panel = QWidget()
+        monitor_layout = QVBoxLayout(monitor_panel)
+        monitor_layout.setContentsMargins(0, 0, 0, 0)
+        monitor_layout.setSpacing(0)
+        monitor_header = QFrame()
+        monitor_header.setObjectName("panelHeader")
+        monitor_header_layout = QHBoxLayout(monitor_header)
+        monitor_header_layout.setContentsMargins(12, 0, 8, 0)
+        monitor_header_layout.addWidget(QLabel("PROGRAM MONITOR"))
+        monitor_header_layout.addStretch()
+        monitor_meta = QLabel("Sequence 01   •   Fit")
+        monitor_meta.setObjectName("panelMeta")
+        monitor_header_layout.addWidget(monitor_meta)
+        monitor_layout.addWidget(monitor_header)
+
         self.video_container = QFrame()
         self.video_container.setObjectName("videoDisplayFrame")
         self.video_stack = QStackedLayout(self.video_container)
@@ -60,7 +90,7 @@ class VideoPanel(QWidget):
         placeholder_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_placeholder_label = QLabel("🎬\n\nDrop video here or use File → Import Video")
         self.video_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video_placeholder_label.setStyleSheet("font-size: 16pt; font-weight: bold; color: #8B949E;")
+        self.video_placeholder_label.setObjectName("dropPlaceholder")
         placeholder_layout.addWidget(self.video_placeholder_label)
         self.video_stack.addWidget(self.placeholder_widget)
 
@@ -81,11 +111,24 @@ class VideoPanel(QWidget):
 
         # Show placeholder initially
         self.video_stack.setCurrentIndex(0)
-        main_layout.addWidget(self.video_container, stretch=1)
+        monitor_layout.addWidget(self.video_container, 1)
+        self.video_splitter.addWidget(monitor_panel)
+
+        self.lower_panel = QWidget()
+        lower_layout = QVBoxLayout(self.lower_panel)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.setSpacing(0)
+        self.video_splitter.addWidget(self.lower_panel)
+        self.video_splitter.setStretchFactor(0, 2)
+        self.video_splitter.setStretchFactor(1, 1)
+        self.video_splitter.setSizes([500, 320])
 
         # 2. Player Controls Bar
-        controls_layout = QHBoxLayout()
-        controls_layout.setSpacing(8)
+        controls_bar = QFrame()
+        controls_bar.setObjectName("transportBar")
+        controls_layout = QHBoxLayout(controls_bar)
+        controls_layout.setContentsMargins(10, 5, 10, 5)
+        controls_layout.setSpacing(6)
 
         self.play_button = QPushButton("▶")
         self.play_button.setToolTip("Play/Pause (Space)")
@@ -138,20 +181,40 @@ class VideoPanel(QWidget):
         controls_layout.addWidget(self.volume_slider)
         controls_layout.addWidget(self.speed_combo)
         controls_layout.addWidget(self.fullscreen_button)
-        main_layout.addLayout(controls_layout)
+        lower_layout.addWidget(controls_bar)
 
         # 3. Interactive Timeline (Phase 4)
         self.timeline_frame = QFrame()
         self.timeline_frame.setObjectName("timelineFrame")
-        self.timeline_frame.setFixedHeight(160)
+        # This bottom editing area is conventionally called the timeline.
+        # Give tracks enough vertical room and let the splitter resize it.
+        self.timeline_frame.setMinimumHeight(240)
         timeline_layout = QVBoxLayout(self.timeline_frame)
-        timeline_layout.setContentsMargins(6, 6, 6, 6)
+        timeline_layout.setContentsMargins(0, 0, 0, 0)
+        timeline_layout.setSpacing(0)
+
+        timeline_header = QFrame()
+        timeline_header.setObjectName("panelHeader")
+        timeline_header_layout = QHBoxLayout(timeline_header)
+        timeline_header_layout.setContentsMargins(12, 0, 8, 0)
+        timeline_header_layout.addWidget(QLabel("TIMELINE  •  Sequence 01"))
+        timeline_header_layout.addStretch()
+        timeline_meta = QLabel("V  Selection     C  Razor     Scroll  Zoom")
+        timeline_meta.setObjectName("panelMeta")
+        timeline_header_layout.addWidget(timeline_meta)
+        timeline_layout.addWidget(timeline_header)
 
         from personal_video_editor.ui.timeline_widget import TimelineWidget
 
         self.timeline = TimelineWidget()
         timeline_layout.addWidget(self.timeline)
-        main_layout.addWidget(self.timeline_frame)
+        self.timeline_scrollbar = QScrollBar(Qt.Orientation.Horizontal)
+        self.timeline_scrollbar.setObjectName("timelineScrollBar")
+        self.timeline_scrollbar.setRange(0, 0)
+        self.timeline_scrollbar.setSingleStep(24)
+        self.timeline_scrollbar.setToolTip("Scroll left and right through the zoomed timeline")
+        timeline_layout.addWidget(self.timeline_scrollbar)
+        lower_layout.addWidget(self.timeline_frame)
 
         # 4. Progress Section (initially hidden)
         self.progress_container = QFrame()
@@ -176,7 +239,7 @@ class VideoPanel(QWidget):
         progress_layout.addWidget(self.progress_bar, stretch=1)
         progress_layout.addWidget(self.eta_label)
         progress_layout.addWidget(self.cancel_button)
-        main_layout.addWidget(self.progress_container)
+        lower_layout.addWidget(self.progress_container)
         self.progress_container.setVisible(False)
 
         # 5. Download / Export Section (initially hidden)
@@ -206,7 +269,7 @@ class VideoPanel(QWidget):
 
         download_layout.addLayout(btn_layout)
         download_layout.addWidget(self.file_info_label)
-        main_layout.addWidget(self.download_container)
+        lower_layout.addWidget(self.download_container)
         self.download_container.setVisible(False)
 
         # Keep reference to controls
@@ -241,6 +304,16 @@ class VideoPanel(QWidget):
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
         self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
         self.fullscreen_button.clicked.connect(self._on_fullscreen_clicked)
+        self.timeline_scrollbar.valueChanged.connect(self.timeline.set_scroll_offset)
+        self.timeline.scroll_metrics_changed.connect(self._update_timeline_scrollbar)
+
+    def _update_timeline_scrollbar(self, maximum: int, value: int) -> None:
+        """Synchronize the native scrollbar with timeline zoom and panning."""
+        self.timeline_scrollbar.blockSignals(True)
+        self.timeline_scrollbar.setRange(0, maximum)
+        self.timeline_scrollbar.setPageStep(max(40, self.timeline.width() - 60))
+        self.timeline_scrollbar.setValue(value)
+        self.timeline_scrollbar.blockSignals(False)
 
     # ── Player Operations ─────────────────────────────────────────
     

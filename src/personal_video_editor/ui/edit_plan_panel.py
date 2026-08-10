@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QButtonGroup,
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSize
 
 from personal_video_editor.parser.edit_plan_parser import parse_edit_plan, to_card_dict
 
@@ -247,6 +247,10 @@ class EditPlanPanel(QWidget):
     operation_edit_clicked = Signal(str)
     operation_preview_clicked = Signal(str)
 
+    def minimumSizeHint(self) -> QSize:
+        """Allow the inspector to retain a compact NLE-style width."""
+        return QSize(340, 560)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.operations_list: list[dict] = []
@@ -255,16 +259,22 @@ class EditPlanPanel(QWidget):
     def _init_ui(self) -> None:
         # Main layout
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 10, 10, 10)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(0, 0, 0, 8)
+        main_layout.setSpacing(8)
 
         # 1. Header Label
-        header_lbl = QLabel("Editing Plan")
-        header_lbl.setStyleSheet("font-size: 14pt; font-weight: bold; color: #58A6FF;")
-        main_layout.addWidget(header_lbl)
+        header = QFrame()
+        header.setObjectName("panelHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 0, 8, 0)
+        header_lbl = QLabel("AI EDIT CONTROLS")
+        header_layout.addWidget(header_lbl)
+        header_layout.addStretch()
+        header_layout.addWidget(QLabel("≡"))
+        main_layout.addWidget(header)
 
         # 2. Text Input Section
-        input_lbl = QLabel("Paste editing analysis:")
+        input_lbl = QLabel("  INSTRUCTIONS")
         input_lbl.setStyleSheet("color: #8B949E; font-weight: 500;")
         main_layout.addWidget(input_lbl)
 
@@ -277,6 +287,8 @@ class EditPlanPanel(QWidget):
             "low suspense drone"
         )
         self.text_edit.setMinimumHeight(150)
+        self.text_edit.setMaximumHeight(210)
+        self.text_edit.setObjectName("instructionEditor")
         main_layout.addWidget(self.text_edit)
 
         # Button row for text area
@@ -355,6 +367,7 @@ class EditPlanPanel(QWidget):
         # Empty state display inside the scroll list
         self.empty_state_label = QLabel("No edits yet. Paste an editing plan and click Parse.")
         self.empty_state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_state_label.setWordWrap(True)
         self.empty_state_label.setStyleSheet("color: #8B949E; font-style: italic; font-size: 11pt;")
         self.cards_layout.addWidget(self.empty_state_label)
 
