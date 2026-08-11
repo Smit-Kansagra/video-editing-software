@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field, model_validator
 from typing import Dict, List, Optional
 from personal_video_editor.models.edit_operation import EditOperation
 from personal_video_editor.models.timeline import Timeline
+from personal_video_editor.shorts.config import ShortsRenderConfig
 
 class VideoMetadata(BaseModel):
     duration_ms: int = 0
@@ -11,6 +12,7 @@ class VideoMetadata(BaseModel):
     size_bytes: int = 0
     format_name: str = ""
     codec_name: str = ""
+    has_audio: bool = False
 
 class ExportSettings(BaseModel):
     preset: str = "1080p"
@@ -39,6 +41,7 @@ class Project(BaseModel):
     sfx_mappings: Dict[str, str] = Field(default_factory=dict)
     export_settings: ExportSettings = Field(default_factory=ExportSettings)
     settings: ProjectSettings = Field(default_factory=ProjectSettings)
+    shorts_config: ShortsRenderConfig = Field(default_factory=ShortsRenderConfig)
 
     @model_validator(mode="after")
     def _backfill_timeline(self) -> "Project":

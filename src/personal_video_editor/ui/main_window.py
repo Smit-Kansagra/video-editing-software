@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QFrame,
     QButtonGroup,
+    QStackedWidget,
 )
 
 from personal_video_editor.ffmpeg.discovery import find_ffmpeg_binaries
@@ -41,6 +42,7 @@ from personal_video_editor.ui.edit_plan_panel import EditPlanPanel
 from personal_video_editor.ui.export_dialog import ExportDialog
 from personal_video_editor.ui.settings_dialog import SettingsDialog
 from personal_video_editor.ui.sfx_library_dialog import SfxLibraryDialog
+from personal_video_editor.ui.shorts_page import ShortsPage
 from personal_video_editor.workers.probe_worker import ProbeWorker
 from personal_video_editor.workers.render_worker import RenderWorker
 from personal_video_editor.workers.preview_worker import PreviewWorker
@@ -103,13 +105,28 @@ class MainWindow(QMainWindow):
         workspace_layout.addWidget(project_title)
         workspace_layout.addStretch()
         self.workspace_group = QButtonGroup(self)
-        for name in ("Import", "Edit", "Color", "Audio", "Export"):
-            button = QPushButton(name)
-            button.setObjectName("workspaceTab")
-            button.setCheckable(True)
-            button.setChecked(name == "Edit")
-            self.workspace_group.addButton(button)
-            workspace_layout.addWidget(button)
+        self.workspace_group.setExclusive(True)
+        self.editor_workspace_btn = QPushButton("EDITOR")
+        self.editor_workspace_btn.setObjectName("workspaceTab")
+        self.editor_workspace_btn.setCheckable(True)
+        self.editor_workspace_btn.setChecked(True)
+        self.editor_workspace_btn.setToolTip("Open the normal full video editor")
+        self.shorts_workspace_btn = QPushButton("SHORTS STUDIO")
+        self.shorts_workspace_btn.setObjectName("shortsWorkspaceTab")
+        self.shorts_workspace_btn.setCheckable(True)
+        self.shorts_workspace_btn.setToolTip("Open the dedicated 9:16 Shorts editing workspace")
+        self.workspace_group.addButton(self.editor_workspace_btn, 0)
+        self.workspace_group.addButton(self.shorts_workspace_btn, 1)
+        workspace_layout.addWidget(self.editor_workspace_btn)
+        workspace_layout.addWidget(self.shorts_workspace_btn)
+        sfx_nav = QPushButton("SFX LIBRARY")
+        sfx_nav.setObjectName("workspaceTab")
+        sfx_nav.clicked.connect(self.on_sfx_library)
+        settings_nav = QPushButton("SETTINGS")
+        settings_nav.setObjectName("workspaceTab")
+        settings_nav.clicked.connect(self.on_settings)
+        workspace_layout.addWidget(sfx_nav)
+        workspace_layout.addWidget(settings_nav)
         workspace_layout.addStretch()
         self.quick_export_btn = QPushButton("Quick Export")
         self.quick_export_btn.setObjectName("quickExportButton")
@@ -159,7 +176,17 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([1080, 360])
         content_layout.addWidget(self.splitter, 1)
-        root_layout.addWidget(content, 1)
+        self.workspace_stack = QStackedWidget()
+        self.editor_workspace = content
+        self.shorts_page = ShortsPage(
+            self.ffmpeg_path, self.ffprobe_path, self.asset_library, self
+        )
+        self.shorts_page.status_changed.connect(self.set_status)
+        self.shorts_page.config_changed.connect(self._on_shorts_config_changed)
+        self.workspace_stack.addWidget(self.editor_workspace)
+        self.workspace_stack.addWidget(self.shorts_page)
+        self.workspace_group.idClicked.connect(self._switch_workspace)
+        root_layout.addWidget(self.workspace_stack, 1)
         self.setCentralWidget(root)
 
         self._create_menus()
@@ -190,6 +217,7 @@ class MainWindow(QMainWindow):
 
         view_menu = menubar.addMenu("&View")
         view_menu.addAction(self._act("Toggle &Layout", self.toggle_layout, QKeySequence("Ctrl+L")))
+        view_menu.addAction(self._act("Open &Shorts Studio", lambda: self._switch_workspace(1), QKeySequence("Ctrl+Shift+S")))
         self.fullscreen_act = self._act("&Fullscreen", self.on_toggle_fullscreen, QKeySequence("F11"), checkable=True)
         view_menu.addAction(self.fullscreen_act)
 
@@ -239,6 +267,19 @@ class MainWindow(QMainWindow):
         self.video_panel.playback_state_changed.connect(self._on_preview_playback_state)
         self.video_panel.timeline.playhead_moved.connect(self._on_timeline_seek)
         self.video_panel.timeline.range_changed.connect(self._on_operation_range_changed)
+
+    def _switch_workspace(self, workspace_id: int) -> None:
+        """Switch between the normal editor and dedicated Shorts Studio."""
+        workspace_id = 1 if workspace_id == 1 else 0
+        self.workspace_stack.setCurrentIndex(workspace_id)
+        button = self.workspace_group.button(workspace_id)
+        if button is not None:
+            button.setChecked(True)
+        self.quick_export_btn.setVisible(workspace_id == 0)
+        self.set_status("Shorts Studio ready" if workspace_id else "Editor workspace ready")
+
+    def _on_shorts_config_changed(self, config) -> None:
+        self.project_manager.project.shorts_config = config
 
     # ── Status / FFmpeg ─────────────────────────────────────────────────
     def set_status(self, message: str, timeout_ms: int = 5000) -> None:
@@ -290,7 +331,14 @@ class MainWindow(QMainWindow):
         settings = QSettings("PersonalVideoEditor", "MainWindow")
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("splitter_state_editor_v1", self.splitter.saveState())
+        try:
+            self.project_manager.project.shorts_config = self.shorts_page.to_config()
+        except ValueError:
+            # Preserve the last valid Shorts configuration when an unfinished
+            # trim is on screen during shutdown.
+            pass
         self.project_manager.autosave()
+        self.shorts_page.shutdown()
 
         # Gracefully stop any running workers to avoid thread-destroyed warnings.
         for worker in (self._probe_worker, self._render_worker, self._preview_worker, self._proxy_worker):
@@ -410,6 +458,7 @@ class MainWindow(QMainWindow):
         self.edit_panel.clear_cards()
         self.video_panel.clear_video_source()
         self.video_panel.timeline.set_operations([])
+        self.shorts_page.set_config(self.project_manager.project.shorts_config)
         self.set_status("Created new editing project.")
 
     def on_open_project(self) -> None:
@@ -424,6 +473,7 @@ class MainWindow(QMainWindow):
             card_dicts = [to_card_dict(op) for op in project.operations]
             self._card_models = project.operations
             self.edit_panel.populate_cards(card_dicts)
+            self.shorts_page.set_config(project.shorts_config)
             if project.timeline.tracks:
                 self.video_panel.timeline.set_tracks(timeline_ui_data(project.timeline))
             else:
@@ -442,6 +492,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self._sync_operations_from_panel()
+            self.project_manager.project.shorts_config = self.shorts_page.to_config()
             self.project_manager.save_project(Path(self.project_path))
             self.set_status(f"Saved project: {self.project_path}")
         except Exception as e:  # noqa: BLE001

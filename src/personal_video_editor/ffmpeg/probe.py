@@ -66,6 +66,7 @@ def probe_video(video_path: Path) -> VideoMetadata:
                     pass
                     
         elif codec_type == "audio" and not metadata.duration_ms:
+            metadata.has_audio = True
             # If video stream doesn't specify duration, fallback to audio stream
             duration_s = stream.get("duration")
             if duration_s:
@@ -73,6 +74,8 @@ def probe_video(video_path: Path) -> VideoMetadata:
                     metadata.duration_ms = int(float(duration_s) * 1000)
                 except ValueError:
                     pass
+        elif codec_type == "audio":
+            metadata.has_audio = True
                     
     # Final fallback for duration from format
     if not metadata.duration_ms and fmt.get("duration"):

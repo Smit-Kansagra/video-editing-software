@@ -503,6 +503,29 @@ def get_dark_stylesheet() -> str:
         border-bottom: 2px solid #4CC2FF;
     }}
 
+    QPushButton#shortsWorkspaceTab {{
+        background-color: #35215D;
+        color: #DCCBFF;
+        border: 1px solid #6847A8;
+        border-radius: 4px;
+        min-height: 28px;
+        padding: 0 16px;
+        font-weight: 800;
+        letter-spacing: 1px;
+    }}
+
+    QPushButton#shortsWorkspaceTab:hover {{
+        background-color: #472D79;
+        border-color: #BC8CFF;
+        color: white;
+    }}
+
+    QPushButton#shortsWorkspaceTab:checked {{
+        background-color: #6F42C1;
+        border-color: #BC8CFF;
+        color: white;
+    }}
+
     QPushButton#quickExportButton {{
         background-color: #5F39C6;
         color: white;
@@ -630,4 +653,42 @@ def get_dark_stylesheet() -> str:
 
     QSplitter::handle {{ background-color: #090909; }}
     QSplitter::handle:hover {{ background-color: #4CC2FF; }}
+
+    QFrame#shortsHeader {{
+        background-color: #1E1A26;
+        border-bottom: 1px solid #3E3154;
+        min-height: 52px;
+        max-height: 52px;
+    }}
+
+    QLabel#shortsTitle {{
+        color: #D8C4FF;
+        font-size: 15pt;
+        font-weight: 900;
+        letter-spacing: 2px;
+    }}
+
+    QGroupBox#shortsCard {{
+        background-color: #222222;
+        border: 1px solid #3A3A3A;
+        border-radius: 5px;
+        margin-top: 13px;
+        padding: 12px 7px 7px 7px;
+        font-weight: 700;
+    }}
+
+    QGroupBox#shortsCard::title {{
+        subcontrol-origin: margin;
+        left: 9px;
+        color: #BC8CFF;
+        padding: 0 5px;
+    }}
+
+    QFrame#shortsPreviewPanel {{ background-color: #101010; }}
+    QFrame#verticalPreview {{
+        background-color: #000000;
+        border: 2px solid #4A376A;
+        border-radius: 8px;
+    }}
+    QScrollArea#shortsControls {{ border: none; border-right: 1px solid #090909; }}
     """

@@ -11,22 +11,14 @@ class AssetLibrary:
     """Maps SFX categories (e.g. 'Heartbeat') to local audio file paths."""
 
     DEFAULT_CATEGORIES = [
-        "Suspense Drone",
-        "Heartbeat",
-        "Tension Riser",
-        "Impact Hit",
-        "Digging SFX",
-        "Light Crunch",
-        "Camera Click",
-        "Soft Pop",
-        "Water Ambience",
-        "Light Splashes",
-        "Footsteps",
-        "Whoosh SFX",
-        "Soft Wind",
-        "Music Rise",
-        "Low Rumble",
-        "Chime",
+        "Whoosh", "Impact Hit", "Soft Pop", "Fart", "Fire Burst", "Crack",
+        "Record Scratch", "Meme Pop", "Crowd Reaction", "Click", "Swipe",
+        "Riser", "Drop", "Bell", "Ding", "Error", "Success", "Boom",
+        "Footsteps", "Wind", "Water", "Laugh", "Suspense", "Custom",
+        # Legacy mappings remain available to existing edit plans/projects.
+        "Suspense Drone", "Heartbeat", "Tension Riser", "Digging SFX",
+        "Light Crunch", "Camera Click", "Water Ambience", "Light Splashes",
+        "Whoosh SFX", "Soft Wind", "Music Rise", "Low Rumble", "Chime",
     ]
 
     def __init__(self, mapping_path: Optional[Path] = None) -> None:

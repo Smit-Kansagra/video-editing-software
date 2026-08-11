@@ -178,6 +178,25 @@ won't crash without it.
 
 ---
 
+## Shorts Studio
+
+`SHORTS STUDIO` is a separate workspace inside the main Cutline window. It does
+not replace the normal editor. Select a source, choose Fit/Fill and a trim,
+optionally add captions, original voiceover, stickers, a green-screen CTA,
+timed SFX, and music, then use **SMART SHORTS EDIT** to create deterministic,
+editable effect events. **EXPORT SHORT** renders an H.264/AAC 9:16 MP4 on a
+background thread.
+
+SFX files are mapped through **SFX LIBRARY** and persisted in
+`~/.personal_video_editor/sfx_mappings.json`. The Shorts Asset Manager copies
+reusable CTA, sticker, SFX, music, font, and overlay assets into
+`~/.personal_video_editor/shorts_assets/` without deleting the original file.
+SRT and ASS captions can be imported directly; `faster-whisper` is detected as
+an optional local transcription capability and is not required by the app.
+
+The Monetization Readiness checklist is guidance only. Passing it does not
+guarantee YouTube Partner Program approval; YouTube makes the final decision.
+
 ## Run
 
 ```bash
