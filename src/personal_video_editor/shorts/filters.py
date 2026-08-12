@@ -89,7 +89,10 @@ def build_shorts_command(ffmpeg_path: Path, config: ShortsRenderConfig) -> list[
     if duration <= 0:
         raise ValueError("The selected trim has no duration.")
 
-    args = [str(ffmpeg_path), "-y", "-hide_banner", "-ss", f"{config.start_time:.3f}", "-i", str(source)]
+    args = [str(ffmpeg_path), "-y", "-hide_banner"]
+    if not config.keep_segments:
+        args.extend(["-ss", f"{config.start_time:.3f}"])
+    args.extend(["-i", str(source)])
     assets: list[InputAsset] = []
     source_audio_index = 0
 
@@ -101,14 +104,15 @@ def build_shorts_command(ffmpeg_path: Path, config: ShortsRenderConfig) -> list[
     def add_input(kind: str, path: str, *, overlay: ShortsOverlay | None = None, start: float = 0.0, volume: float = 1.0) -> None:
         index = 1 + len(assets)
         suffix = Path(path).suffix.lower()
-        if kind == "sticker" and suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        if overlay is not None and suffix in {".png", ".jpg", ".jpeg", ".webp"}:
             args.extend(["-loop", "1"])
         args.extend(["-i", str(Path(path))])
         assets.append(InputAsset(index=index, kind=kind, path=Path(path), overlay=overlay, start_time=start, volume=volume))
 
     for overlay in config.overlays:
         if overlay.enabled and overlay.path and Path(overlay.path).is_file():
-            add_input("cta" if overlay.kind == "cta" else "sticker", overlay.path, overlay=overlay, start=overlay.start_time)
+            kind = overlay.kind if overlay.kind in {"cta", "sticker", "broll"} else "sticker"
+            add_input(kind, overlay.path, overlay=overlay, start=overlay.start_time)
     if config.voiceover_path and Path(config.voiceover_path).is_file():
         add_input("voiceover", config.voiceover_path, start=config.voiceover_start, volume=config.voiceover_volume)
     if config.music_path and Path(config.music_path).is_file():
@@ -118,7 +122,45 @@ def build_shorts_command(ffmpeg_path: Path, config: ShortsRenderConfig) -> list[
             add_input("sfx", event.path, start=event.start_time, volume=event.volume)
 
     width, height = config.output_size
-    video_parts, current = build_vertical_filter(config)
+    source_video_label = "[0:v]"
+    source_audio_label = f"[{source_audio_index}:a]"
+    cut_video_parts: list[str] = []
+    cut_audio_parts: list[str] = []
+    if config.keep_segments:
+        video_labels: list[str] = []
+        audio_labels: list[str] = []
+        for index, segment in enumerate(config.keep_segments):
+            video_label = f"keepv{index}"
+            cut_video_parts.append(
+                f"[0:v]trim=start={segment.source_start:.3f}:end={segment.source_end:.3f},"
+                f"setpts=PTS-STARTPTS[{video_label}]"
+            )
+            video_labels.append(f"[{video_label}]")
+            if config.source_has_audio:
+                audio_label = f"keepa{index}"
+                cut_audio_parts.append(
+                    f"[0:a]atrim=start={segment.source_start:.3f}:end={segment.source_end:.3f},"
+                    f"asetpts=PTS-STARTPTS[{audio_label}]"
+                )
+                audio_labels.append(f"[{audio_label}]")
+        if len(video_labels) == 1:
+            source_video_label = video_labels[0]
+        else:
+            cut_video_parts.append(
+                f"{''.join(video_labels)}concat=n={len(video_labels)}:v=1:a=0[cutvideo]"
+            )
+            source_video_label = "[cutvideo]"
+        if config.source_has_audio:
+            if len(audio_labels) == 1:
+                source_audio_label = audio_labels[0]
+            else:
+                cut_audio_parts.append(
+                    f"{''.join(audio_labels)}concat=n={len(audio_labels)}:v=0:a=1[cutaudio]"
+                )
+                source_audio_label = "[cutaudio]"
+
+    vertical_parts, current = build_vertical_filter(config, source_video_label)
+    video_parts = cut_video_parts + vertical_parts
     effects = list(config.effects)
     if config.hook_enabled and not any(effect.effect_type == "Hook Zoom" for effect in effects):
         effects.insert(0, ShortsEffect(effect_type="Hook Zoom", start_time=0.0, duration=min(config.hook_duration, duration), intensity=config.hook_strength))
@@ -132,7 +174,14 @@ def build_shorts_command(ffmpeg_path: Path, config: ShortsRenderConfig) -> list[
         filters = ["format=rgba"]
         if overlay.chroma_key:
             filters.append(f"chromakey=0x00FF00:{overlay.chroma_similarity:.3f}:{overlay.chroma_blend:.3f}")
-        filters.extend([f"scale=iw*{overlay.scale:.4f}:-1", f"colorchannelmixer=aa={overlay.opacity:.3f}", f"setpts=PTS-STARTPTS+{overlay.start_time:.3f}/TB"])
+        if overlay.kind == "broll":
+            filters.extend([
+                f"scale={width}:{height}:force_original_aspect_ratio=increase",
+                f"crop={width}:{height}",
+            ])
+        else:
+            filters.append(f"scale=iw*{overlay.scale:.4f}:-1")
+        filters.extend([f"colorchannelmixer=aa={overlay.opacity:.3f}", f"setpts=PTS-STARTPTS+{overlay.start_time:.3f}/TB"])
         video_parts.append(f"[{asset.index}:v]{','.join(filters)}[{prepared}]")
         x, y = position_expression(overlay.position)
         if overlay.x is not None:
@@ -157,10 +206,10 @@ def build_shorts_command(ffmpeg_path: Path, config: ShortsRenderConfig) -> list[
         current = "captioned"
     video_parts.append(f"[{current}]fps={config.fps},format=yuv420p[vout]")
 
-    audio_parts: list[str] = []
+    audio_parts: list[str] = list(cut_audio_parts)
     mix_labels: list[str] = []
     source_label = "sourceaudio"
-    audio_parts.append(f"[{source_audio_index}:a]atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,volume={config.source_volume:.3f}[{source_label}]")
+    audio_parts.append(f"{source_audio_label}atrim=0:{duration:.3f},asetpts=PTS-STARTPTS,volume={config.source_volume:.3f}[{source_label}]")
     voice = next((item for item in assets if item.kind == "voiceover"), None)
     if voice is not None:
         delay = int(voice.start_time * 1000)

@@ -21,8 +21,9 @@ class FFmpegRunError(Exception):
 
 
 class FFmpegRunner:
-    def __init__(self, args: list[str]) -> None:
+    def __init__(self, args: list[str], duration_seconds: float | None = None) -> None:
         self._args = args
+        self._duration_seconds = max(0.0, duration_seconds or 0.0)
         self._process: Optional[subprocess.Popen] = None
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
@@ -47,7 +48,7 @@ class FFmpegRunner:
             )
 
         assert self._process is not None
-        duration = self._parse_duration(self._args)
+        duration = self._duration_seconds or self._parse_duration(self._args)
 
         reader = threading.Thread(target=self._read_stdout, args=(on_progress, duration, on_log), daemon=True)
         stderr_thread = threading.Thread(target=self._read_stderr, args=(on_log,), daemon=True)
@@ -107,10 +108,18 @@ class FFmpegRunner:
             line = raw.strip()
             if not line:
                 continue
-            if line.startswith("out_time_ms="):
+            if line.startswith(("out_time_us=", "out_time_ms=")):
                 try:
                     out_ms = int(line.split("=", 1)[1])
                     out_s = out_ms / 1_000_000.0
+                    if duration > 0 and on_progress:
+                        on_progress(min(max(out_s / duration, 0.0), 1.0))
+                except ValueError:
+                    pass
+            elif line.startswith("out_time="):
+                try:
+                    hours, minutes, seconds = line.split("=", 1)[1].split(":")
+                    out_s = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
                     if duration > 0 and on_progress:
                         on_progress(min(max(out_s / duration, 0.0), 1.0))
                 except ValueError:

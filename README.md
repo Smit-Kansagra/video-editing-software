@@ -7,7 +7,9 @@ operations, builds an FFmpeg filter graph, and renders the **full source video**
 with the requested effects applied **in place** — untouched parts carry through
 unchanged.
 
-Everything runs on your machine; no media is uploaded anywhere.
+Rendering and asset processing run on your machine; the application never uploads
+media itself. The optional Shorts AI workflow asks you to upload the source to
+ChatGPT manually in your browser for a one-time analysis.
 
 ---
 
@@ -187,15 +189,52 @@ timed SFX, and music, then use **SMART SHORTS EDIT** to create deterministic,
 editable effect events. **EXPORT SHORT** renders an H.264/AAC 9:16 MP4 on a
 background thread.
 
+**AI AUTO EDIT** opens the **One-Paste Automated Edit** dialog. Use **COPY
+FULL-VIDEO ANALYSIS PROMPT**, upload the complete raw video to ChatGPT on the web,
+and paste the single JSON director plan it returns. **BUILD TIMELINE** applies it
+for review; **BUILD & EXPORT** applies it and immediately opens the normal export
+flow. The plan can create real keep/remove jump cuts, generated captions, timed
+effects and SFX, stickers, green-screen clips, and full-frame B-roll.
+
+HyperFrames is built into a second tab in the same **AI AUTO EDIT** dialog. Create
+or select a composition there, run Doctor/Lint/Inspect/Preview, and render it as
+either full-frame B-roll or an overlay. The rendered file is immediately added to
+the AI plan's allow-listed assets. Render HyperFrames graphics before copying the
+full-video analysis prompt so ChatGPT receives their asset IDs and can place them
+on the automated timeline.
+
+The local importer is strict: it rejects malformed JSON, overlapping or invalid
+cut ranges, events placed inside removed footage, unknown fields, and asset IDs
+that do not resolve to files already allow-listed on this computer. Web analysis
+cannot set copyright, originality, commercial-rights, watermark, or final-review
+confirmations. No API key, model setting, server URL, automatic frame upload, or
+in-app AI connection is used.
+
+The Shorts timeline uses the edited output duration and shows separate lanes for
+the source video, visual effects, stickers, green-screen overlays, B-roll, and
+SFX. Drag an item to move it or drag a timed item's white edge to resize it.
+Overlapping items are stacked so they remain visible; zoom and horizontal
+scrolling support longer videos. Preview seeking maps edited time back to the
+correct retained source section.
+
 SFX files are mapped through **SFX LIBRARY** and persisted in
 `~/.personal_video_editor/sfx_mappings.json`. The Shorts Asset Manager copies
-reusable CTA, sticker, SFX, music, font, and overlay assets into
+reusable CTA, sticker, B-roll, SFX, music, font, and overlay assets into
 `~/.personal_video_editor/shorts_assets/` without deleting the original file.
 SRT and ASS captions can be imported directly; `faster-whisper` is detected as
 an optional local transcription capability and is not required by the app.
 
 The Monetization Readiness checklist is guidance only. Passing it does not
 guarantee YouTube Partner Program approval; YouTube makes the final decision.
+
+## HyperFrames inside AI Auto Edit
+
+Open **SHORTS STUDIO â†’ AI AUTO EDIT â†’ HYPERFRAMES MOTION GRAPHICS**. Create or
+select a HyperFrames composition, run **LINT** and **INSPECT LAYOUT**, preview it
+in the HyperFrames browser, then render it. Choose **AI plan full-frame B-roll**
+for title cards/explainers or **AI plan overlay / transparent WebM** for overlays.
+Return to the Automation Plan tab and copy the analysis prompt. There is no
+separate HyperFrames workspace in the main navigation.
 
 ## Run
 

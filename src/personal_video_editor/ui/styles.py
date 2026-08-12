@@ -668,6 +668,16 @@ def get_dark_stylesheet() -> str:
         letter-spacing: 2px;
     }}
 
+    QPushButton#aiDirectorButton {{
+        background-color: #6F42C1;
+        color: white;
+        border: 1px solid #A879FF;
+        border-radius: 4px;
+        padding: 6px 14px;
+        font-weight: 800;
+    }}
+    QPushButton#aiDirectorButton:hover {{ background-color: #8557D6; }}
+
     QGroupBox#shortsCard {{
         background-color: #222222;
         border: 1px solid #3A3A3A;

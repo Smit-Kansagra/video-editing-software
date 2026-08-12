@@ -4,24 +4,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QSettings, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
-    QStackedLayout, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QScrollBar, QSlider, QSpinBox, QSplitter,
+    QStackedLayout, QVBoxLayout, QWidget,
 )
 
 from personal_video_editor.ffmpeg.probe import probe_video
 from personal_video_editor.services.asset_library import AssetLibrary
 from personal_video_editor.shorts.assets import ShortsAssetManager
+from personal_video_editor.shorts.asset_catalog import build_asset_catalog
+from personal_video_editor.shorts.automation_plan import import_automated_plan
 from personal_video_editor.shorts.captions import transcription_status, validate_caption_file
-from personal_video_editor.shorts.config import CaptionConfig, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
+from personal_video_editor.shorts.config import CaptionConfig, ShortsEffect, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
 from personal_video_editor.shorts.presets import apply_preset, generate_smart_edit
+from personal_video_editor.shorts.pasted_plan import PastedPlanError
 from personal_video_editor.ui.shorts_asset_dialog import ShortsAssetDialog
+from personal_video_editor.ui.ai_edit_dialog import AIAutoEditDialog
+from personal_video_editor.ui.shorts_timeline import ShortsTimeline, ShortsTimelineItem
 from personal_video_editor.workers.shorts_render_worker import ShortsRenderWorker
 
 
@@ -46,6 +51,37 @@ class SafeZoneOverlay(QWidget):
         painter.drawText(rect.adjusted(8, 8, -8, -8), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, "SAFE AREA • preview only")
 
 
+class ResponsivePreviewStage(QWidget):
+    """Notify the page whenever the available preview area changes size."""
+
+    resized = Signal()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.resized.emit()
+
+
+class ResponsivePreviewFrame(QFrame):
+    """A preview frame with a changeable size hint and no fixed minimum."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._preferred_size = QSize(300, 533)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self._preferred_size
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(1, 1)
+
+    def set_preferred_size(self, width: int, height: int) -> None:
+        preferred = QSize(max(1, width), max(1, height))
+        if preferred == self._preferred_size:
+            return
+        self._preferred_size = preferred
+        self.updateGeometry()
+
+
 class ShortsPage(QWidget):
     status_changed = Signal(str)
     config_changed = Signal(object)
@@ -58,6 +94,8 @@ class ShortsPage(QWidget):
         self.asset_manager = ShortsAssetManager()
         self._config = ShortsRenderConfig()
         self._render_worker: ShortsRenderWorker | None = None
+        self._output_path = ""
+        self._selected_event_id = ""
         self._previewing_trim = False
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -82,14 +120,24 @@ class ShortsPage(QWidget):
         header_layout.addWidget(title)
         header_layout.addWidget(subtitle)
         header_layout.addStretch()
+        self.ai_edit_btn = QPushButton("AI AUTO EDIT")
+        self.ai_edit_btn.setObjectName("aiDirectorButton")
+        self.ai_edit_btn.setToolTip("Paste a timed edit plan created with ChatGPT on the web.")
+        self.ai_edit_btn.clicked.connect(self._ai_auto_edit)
         self.smart_btn = QPushButton("SMART SHORTS EDIT")
         self.smart_btn.setObjectName("primaryButton")
         self.smart_btn.setToolTip("Creates deterministic, reviewable edit events using the selected creator preset.")
         self.smart_btn.clicked.connect(self._smart_edit)
         reset_btn = QPushButton("RESET")
         reset_btn.clicked.connect(self.reset)
+        self.export_btn = QPushButton("EXPORT")
+        self.export_btn.setObjectName("accentGreenButton")
+        self.export_btn.setToolTip("Choose an MP4 destination and export the Short.")
+        self.export_btn.clicked.connect(self._export)
+        header_layout.addWidget(self.ai_edit_btn)
         header_layout.addWidget(self.smart_btn)
         header_layout.addWidget(reset_btn)
+        header_layout.addWidget(self.export_btn)
         root.addWidget(header)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -102,6 +150,25 @@ class ShortsPage(QWidget):
         splitter.setStretchFactor(2, 0)
         splitter.setSizes([350, 700, 330])
         root.addWidget(splitter, 1)
+
+        # Keep export progress visible at the bottom of the Shorts workspace.
+        # FFmpeg reports real completion values through ShortsRenderWorker.
+        self.export_progress_container = QFrame()
+        self.export_progress_container.setObjectName("panelFrame")
+        progress_layout = QHBoxLayout(self.export_progress_container)
+        progress_layout.setContentsMargins(12, 8, 12, 8)
+        progress_layout.setSpacing(10)
+        self.export_progress_label = QLabel("Exporting Short...")
+        self.export_progress_label.setStyleSheet("font-weight: bold; color: #58A6FF;")
+        self.export_progress_bar = QProgressBar()
+        self.export_progress_bar.setRange(0, 100)
+        self.export_progress_bar.setValue(0)
+        self.export_progress_bar.setFormat("%p%")
+        self.export_progress_bar.setTextVisible(True)
+        progress_layout.addWidget(self.export_progress_label)
+        progress_layout.addWidget(self.export_progress_bar, 1)
+        root.addWidget(self.export_progress_container)
+        self.export_progress_container.hide()
 
     def _build_controls_panel(self) -> QWidget:
         scroll = QScrollArea()
@@ -295,45 +362,110 @@ class ShortsPage(QWidget):
     def _build_preview_panel(self) -> QWidget:
         panel = QFrame(); panel.setObjectName("shortsPreviewPanel")
         layout = QVBoxLayout(panel)
+
+        vertical_splitter = QSplitter(Qt.Orientation.Vertical)
+        vertical_splitter.setChildrenCollapsible(False)
+
+        preview_section = QWidget()
+        preview_layout = QVBoxLayout(preview_section)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
         label = QLabel("9:16 PREVIEW  •  Layout, captions, overlay positions and safe zones")
         label.setStyleSheet("font-weight: 700; color: #A2A2A2;")
-        layout.addWidget(label)
-        stage = QWidget()
-        stage_layout = QHBoxLayout(stage); stage_layout.setContentsMargins(0, 0, 0, 0)
-        stage_layout.addStretch()
-        self.preview_shell = QFrame(); self.preview_shell.setObjectName("verticalPreview"); self.preview_shell.setFixedSize(300, 533)
+        preview_layout.addWidget(label)
+        self.preview_stage = ResponsivePreviewStage()
+        stage_layout = QHBoxLayout(self.preview_stage); stage_layout.setContentsMargins(0, 0, 0, 0)
+        self.preview_shell = ResponsivePreviewFrame(); self.preview_shell.setObjectName("verticalPreview")
+        self.preview_shell.setMinimumSize(1, 1)
         stack = QStackedLayout(self.preview_shell); stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
         self.video_widget = QVideoWidget(); self.player.setVideoOutput(self.video_widget)
         self.safe_overlay = SafeZoneOverlay()
         stack.addWidget(self.video_widget); stack.addWidget(self.safe_overlay)
         self._update_preview_layout(self.layout_combo.currentText())
-        stage_layout.addWidget(self.preview_shell, 1)
-        stage_layout.addStretch()
-        layout.addWidget(stage, 1)
+        stage_layout.addWidget(self.preview_shell, 0, Qt.AlignmentFlag.AlignCenter)
+        preview_layout.addWidget(self.preview_stage, 1)
         transport = QHBoxLayout()
         self.play_btn = QPushButton("PLAY / PAUSE"); self.play_btn.clicked.connect(self._toggle_play)
         self.position_slider = QSlider(Qt.Orientation.Horizontal); self.position_slider.sliderMoved.connect(self.player.setPosition)
         self.time_label = QLabel("00:00 / 00:00")
         transport.addWidget(self.play_btn); transport.addWidget(self.position_slider, 1); transport.addWidget(self.time_label)
-        layout.addLayout(transport)
-        timeline_label = QLabel("GENERATED EFFECT TIMELINE  •  edit times, disable events, or remove them before export")
+        preview_layout.addLayout(transport)
+
+        timeline_section = QWidget()
+        timeline_layout = QVBoxLayout(timeline_section)
+        timeline_layout.setContentsMargins(0, 0, 0, 0)
+        timeline_header = QHBoxLayout()
+        timeline_label = QLabel("EDIT TIMELINE  •  drag clips to move; drag white edges to resize")
         timeline_label.setStyleSheet("font-weight: 700; color: #A2A2A2;")
-        layout.addWidget(timeline_label)
-        self.events_table = QTableWidget(0, 4)
-        self.events_table.setHorizontalHeaderLabels(["On", "Time", "Type", "Kind"])
-        self.events_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.events_table.setMaximumHeight(210)
-        self.events_table.cellChanged.connect(self._event_changed)
-        layout.addWidget(self.events_table)
-        row = QHBoxLayout()
-        delete = QPushButton("Delete Selected Event"); delete.clicked.connect(self._delete_event)
-        row.addStretch(); row.addWidget(delete)
-        layout.addLayout(row)
+        zoom_out = QPushButton("−"); zoom_out.setFixedWidth(30); zoom_out.clicked.connect(lambda: self._change_timeline_zoom(1 / 1.4))
+        self.timeline_zoom_label = QLabel("1.0×")
+        zoom_in = QPushButton("+"); zoom_in.setFixedWidth(30); zoom_in.clicked.connect(lambda: self._change_timeline_zoom(1.4))
+        timeline_header.addWidget(timeline_label, 1)
+        timeline_header.addWidget(zoom_out); timeline_header.addWidget(self.timeline_zoom_label); timeline_header.addWidget(zoom_in)
+        timeline_layout.addLayout(timeline_header)
+
+        self.shorts_timeline = ShortsTimeline()
+        self.shorts_timeline.event_selected.connect(self._select_timeline_event)
+        self.shorts_timeline.event_changed.connect(self._timeline_event_changed)
+        self.shorts_timeline.playhead_moved.connect(self._timeline_playhead_moved)
+        self.shorts_timeline.scroll_metrics_changed.connect(self._timeline_scroll_metrics)
+        timeline_body = QSplitter(Qt.Orientation.Horizontal)
+        timeline_body.setChildrenCollapsible(False)
+        timeline_view = QWidget()
+        timeline_view_layout = QVBoxLayout(timeline_view)
+        timeline_view_layout.setContentsMargins(0, 0, 0, 0)
+        timeline_canvas = QScrollArea()
+        timeline_canvas.setWidgetResizable(True)
+        timeline_canvas.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        timeline_canvas.setMinimumHeight(190)
+        timeline_canvas.setWidget(self.shorts_timeline)
+        timeline_view_layout.addWidget(timeline_canvas, 1)
+        self.timeline_scroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.timeline_scroll.valueChanged.connect(self.shorts_timeline.set_scroll_offset)
+        timeline_view_layout.addWidget(self.timeline_scroll)
+
+        timeline_body.addWidget(timeline_view)
+        timeline_body.setStretchFactor(0, 1)
+        timeline_layout.addWidget(timeline_body, 1)
+
+        vertical_splitter.addWidget(preview_section)
+        vertical_splitter.addWidget(timeline_section)
+        vertical_splitter.setStretchFactor(0, 3)
+        vertical_splitter.setStretchFactor(1, 1)
+        vertical_splitter.setSizes([430, 330])
+        layout.addWidget(vertical_splitter, 1)
+        self.preview_stage.resized.connect(self._resize_preview_shell)
         return panel
+
+    def _resize_preview_shell(self) -> None:
+        """Fit a centered 9:16 preview entirely inside its current stage."""
+        available_width = self.preview_stage.contentsRect().width()
+        available_height = self.preview_stage.contentsRect().height()
+        if available_width <= 0 or available_height <= 0:
+            return
+        height = min(640, available_height)
+        width = round(height * 9 / 16)
+        if width > available_width:
+            width = min(360, available_width)
+            height = round(width * 16 / 9)
+        self.preview_shell.set_preferred_size(width, height)
 
     def _build_export_panel(self) -> QWidget:
         panel = QScrollArea(); panel.setWidgetResizable(True); panel.setMinimumWidth(300); panel.setMaximumWidth(390)
         content = QWidget(); layout = QVBoxLayout(content)
+
+        destination, form = self._card("EXPORT LOCATION")
+        self.output_edit = QLineEdit()
+        self.output_edit.setReadOnly(True)
+        self.output_edit.setPlaceholderText("Choose where to save the exported video")
+        self.output_edit.setToolTip("The full path where the exported MP4 will be saved.")
+        choose_output = QPushButton("CHOOSE SAVE LOCATION")
+        choose_output.setObjectName("primaryButton")
+        choose_output.setToolTip("Choose the folder and filename for the exported MP4 video.")
+        choose_output.clicked.connect(self._choose_output)
+        form.addRow("Save as", self.output_edit)
+        form.addRow(choose_output)
+        layout.addWidget(destination)
+
         readiness, form = self._card("MONETIZATION READINESS")
         info = QLabel("Checks editing signals that may help demonstrate original creative contribution. It does not guarantee monetization.")
         info.setWordWrap(True); info.setStyleSheet("color: #8B949E;")
@@ -356,21 +488,6 @@ class ShortsPage(QWidget):
         form.addRow(disclaimer)
         layout.addWidget(readiness)
 
-        export, form = self._card("EXPORT SHORT")
-        self.output_edit = QLineEdit()
-        browse = QPushButton("Choose Output"); browse.clicked.connect(self._choose_output)
-        self.export_btn = QPushButton("EXPORT SHORT"); self.export_btn.setObjectName("accentGreenButton"); self.export_btn.clicked.connect(self._export)
-        self.export_btn.setToolTip("Renders H.264/AAC MP4 in a background thread.")
-        self.progress = QProgressBar(); self.progress.setRange(0, 100)
-        self.stage_label = QLabel("Ready"); self.stage_label.setWordWrap(True)
-        self.cancel_btn = QPushButton("Cancel Render"); self.cancel_btn.setObjectName("accentRedButton"); self.cancel_btn.clicked.connect(self.cancel_render); self.cancel_btn.setEnabled(False)
-        form.addRow("Output", self.output_edit)
-        form.addRow(browse)
-        form.addRow(self.export_btn)
-        form.addRow(self.progress)
-        form.addRow(self.stage_label)
-        form.addRow(self.cancel_btn)
-        layout.addWidget(export)
         layout.addStretch()
         panel.setWidget(content)
         return panel
@@ -399,12 +516,23 @@ class ShortsPage(QWidget):
 
     def load_video(self, path: Path) -> None:
         self.source_edit.setText(str(path)); self.player.setSource(QUrl.fromLocalFile(str(path)))
-        self.output_edit.setText(str(path.with_name(f"{path.stem}_short.mp4")))
+        self._output_path = str(path.with_name(f"{path.stem}_short.mp4"))
+        self.output_edit.setText(self._output_path)
         try:
             metadata = probe_video(path)
             duration = metadata.duration_ms / 1000.0
             self.trim_start.setMaximum(duration); self.trim_end.setMaximum(duration); self.trim_end.setValue(duration)
-            self._config = self._config.model_copy(update={"input_path": str(path), "output_path": self.output_edit.text(), "source_duration": duration, "source_has_audio": metadata.has_audio, "start_time": 0.0, "end_time": duration})
+            self._config = self._config.model_copy(update={
+                "input_path": str(path),
+                "output_path": self._output_path,
+                "source_duration": duration,
+                "source_has_audio": metadata.has_audio,
+                "start_time": 0.0,
+                "end_time": duration,
+                "keep_segments": [],
+                "caption_cues": [],
+                "pasted_automation_plan": "",
+            })
             self.status_changed.emit(f"Shorts source loaded: {path.name} ({duration:.1f}s)")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Video Metadata Unavailable", str(exc))
@@ -414,6 +542,8 @@ class ShortsPage(QWidget):
 
     def _trim_changed(self) -> None:
         self.trim_duration.setText(f"{max(0.0, self.trim_end.value() - self.trim_start.value()):.2f} s")
+        if hasattr(self, "shorts_timeline"):
+            self._refresh_events()
 
     def _preview_trim(self) -> None:
         if not self.source_edit.text():
@@ -439,6 +569,10 @@ class ShortsPage(QWidget):
     def _position_changed(self, value: int) -> None:
         self.position_slider.setValue(value)
         self.time_label.setText(f"{value / 1000:.1f}s / {self.player.duration() / 1000:.1f}s")
+        if hasattr(self, "shorts_timeline"):
+            output_time = self._config.source_to_output_time(value / 1000.0)
+            if output_time is not None:
+                self.shorts_timeline.set_playhead(output_time)
         if self._previewing_trim and value >= int(self.trim_end.value() * 1000):
             self.player.pause(); self._previewing_trim = False
 
@@ -465,6 +599,33 @@ class ShortsPage(QWidget):
         if not path: return
         self._config.overlays.append(ShortsOverlay(path=path, kind="sticker", start_time=self.sticker_start.value(), duration=self.sticker_duration.value(), position=self.sticker_position.currentText()))
         self._update_overlay_count(); self._refresh_events()
+
+    def add_generated_overlay(self, path: Path) -> bool:
+        """Add a rendered HyperFrames clip at the current Shorts playhead."""
+        if not self.source_edit.text() or not path.is_file():
+            return False
+        start = max(0.0, self.player.position() / 1000.0 - self.trim_start.value())
+        start = min(start, max(0.0, self._timeline_duration() - 0.05))
+        try:
+            duration = probe_video(path).duration_ms / 1000.0
+        except Exception:  # noqa: BLE001 - the renderer validates media later
+            duration = min(3.0, self._timeline_duration() - start)
+        duration = max(0.05, min(duration, self._timeline_duration() - start, 120.0))
+        self._config.overlays.append(
+            ShortsOverlay(
+                path=str(path),
+                kind="overlay",
+                start_time=start,
+                duration=duration,
+                position="Center",
+                scale=1.0,
+            )
+        )
+        self._update_overlay_count()
+        self._refresh_events()
+        self.readiness_checks[2].setChecked(True)
+        self.config_changed.emit(self._config)
+        return True
 
     def _add_cta(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Add Subscribe / CTA Overlay", "", "CTA Video or Overlay (*.mp4 *.mov *.webm *.png *.webp)")
@@ -502,54 +663,118 @@ class ShortsPage(QWidget):
         self._refresh_events(); self.readiness_checks[2].setChecked(True)
         self.status_changed.emit(f"Smart Shorts Edit created {len(self._config.effects)} visual and {len(self._config.sfx_events)} matched SFX events for review.")
 
+    def _ai_auto_edit(self) -> None:
+        """Build a complete timeline from one strict ChatGPT director plan."""
+        if not self.source_edit.text():
+            QMessageBox.warning(self, "No Video", "Select a source video first.")
+            return
+        try:
+            config = self.to_config()
+        except ValueError as exc:
+            QMessageBox.warning(self, "AI Auto Edit", str(exc))
+            return
+        catalog = build_asset_catalog(self.asset_manager, self.sfx_library, config)
+        dialog = AIAutoEditDialog(catalog, config, self)
+        export_after_apply = False
+        while dialog.exec():
+            if not dialog.has_plan():
+                QMessageBox.information(
+                    dialog,
+                    "No Pasted Plan",
+                    "Paste the JSON director plan returned by ChatGPT.",
+                )
+                continue
+            try:
+                self._config, counts = import_automated_plan(
+                    config,
+                    dialog.plan_text(),
+                    catalog,
+                    self.asset_manager.root / "generated_captions",
+                )
+                self._config.pasted_automation_plan = dialog.plan_text()
+                export_after_apply = dialog.export_after_apply()
+            except PastedPlanError as exc:
+                QMessageBox.warning(dialog, "Director Plan Is Invalid", str(exc))
+                continue
+            break
+        else:
+            return
+        self.set_config(self._config)
+        self.config_changed.emit(self._config)
+        self.status_changed.emit(
+            f"Automated timeline built: {counts.output_duration:.1f}s from {counts.source_duration:.1f}s, "
+            f"{counts.keep_segments} kept sections, {counts.captions} captions, {counts.effects} effects, "
+            f"{counts.sfx} SFX, and {counts.overlays} overlays. Rights and final review still require confirmation."
+        )
+        if export_after_apply:
+            QTimer.singleShot(0, self._export)
+
     # ---- editable events -------------------------------------------------
     def _refresh_events(self) -> None:
-        self.events_table.blockSignals(True); self.events_table.setRowCount(0)
-        rows: list[tuple[str, float, str, str, bool]] = []
-        rows.extend((item.id, item.start_time, item.effect_type, "Visual", item.enabled) for item in self._config.effects)
-        rows.extend((item.id, item.start_time, item.category, "SFX", item.enabled) for item in self._config.sfx_events)
-        rows.extend((item.id, item.start_time, Path(item.path).name or item.kind, "CTA" if item.kind == "cta" else "Overlay", item.enabled) for item in self._config.overlays)
-        for event_id, start, name, kind, enabled in sorted(rows, key=lambda item: item[1]):
-            row = self.events_table.rowCount(); self.events_table.insertRow(row)
-            on = QTableWidgetItem(); on.setFlags(on.flags() | Qt.ItemFlag.ItemIsUserCheckable); on.setCheckState(Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked); on.setData(Qt.ItemDataRole.UserRole, event_id)
-            name_item = QTableWidgetItem(name)
-            if kind in {"CTA", "Overlay"}:
-                name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            kind_item = QTableWidgetItem(kind)
-            kind_item.setFlags(kind_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.events_table.setItem(row, 0, on); self.events_table.setItem(row, 1, QTableWidgetItem(f"{start:.2f}")); self.events_table.setItem(row, 2, name_item); self.events_table.setItem(row, 3, kind_item)
-        self.events_table.blockSignals(False)
+        items: list[ShortsTimelineItem] = []
+        items.extend(
+            ShortsTimelineItem(item.id, "Visual", item.effect_type, item.start_time, item.duration, item.enabled)
+            for item in self._config.effects
+        )
+        items.extend(
+            ShortsTimelineItem(item.id, "SFX", item.category, item.start_time, 0.05, item.enabled)
+            for item in self._config.sfx_events
+        )
+        items.extend(
+            ShortsTimelineItem(
+                item.id,
+                "Green Screen" if item.kind == "cta" or item.chroma_key else "B-Roll" if item.kind == "broll" else "Stickers",
+                Path(item.path).stem or item.kind,
+                item.start_time,
+                item.duration,
+                item.enabled,
+            )
+            for item in self._config.overlays
+        )
+        self.shorts_timeline.set_source_label(Path(self.source_edit.text()).name if self.source_edit.text() else "Source video")
+        self.shorts_timeline.set_items(items, self._timeline_duration())
+        self.shorts_timeline.set_selected(self._selected_event_id)
 
     def _find_event(self, event_id: str):
         return next((item for group in (self._config.effects, self._config.sfx_events, self._config.overlays) for item in group if item.id == event_id), None)
 
-    def _event_changed(self, row: int, column: int) -> None:
-        id_item = self.events_table.item(row, 0)
-        if id_item is None: return
-        event = self._find_event(str(id_item.data(Qt.ItemDataRole.UserRole)))
-        if event is None: return
-        if column == 0: event.enabled = id_item.checkState() == Qt.CheckState.Checked
-        elif column == 1:
-            try: event.start_time = max(0.0, float(self.events_table.item(row, 1).text()))
-            except ValueError: self._refresh_events()
-        elif column == 2:
-            name = self.events_table.item(row, 2).text().strip()
-            if hasattr(event, "effect_type") and name:
-                event.effect_type = name
-            elif hasattr(event, "category") and name:
-                event.category = name
-                mapped = self.sfx_library.get_mapping(name)
-                if mapped is not None:
-                    event.path = str(mapped)
+    def _timeline_duration(self) -> float:
+        if self._config.keep_segments:
+            return max(0.05, self._config.duration)
+        return max(0.05, self.trim_end.value() - self.trim_start.value())
 
-    def _delete_event(self) -> None:
-        row = self.events_table.currentRow()
-        if row < 0: return
-        event_id = str(self.events_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
-        self._config.effects = [item for item in self._config.effects if item.id != event_id]
-        self._config.sfx_events = [item for item in self._config.sfx_events if item.id != event_id]
-        self._config.overlays = [item for item in self._config.overlays if item.id != event_id]
-        self._update_overlay_count(); self._refresh_events()
+    def _change_timeline_zoom(self, factor: float) -> None:
+        self.shorts_timeline.set_zoom(self.shorts_timeline.zoom() * factor)
+        self.timeline_zoom_label.setText(f"{self.shorts_timeline.zoom():.1f}×")
+
+    def _timeline_scroll_metrics(self, maximum: int, current: int) -> None:
+        self.timeline_scroll.blockSignals(True)
+        self.timeline_scroll.setRange(0, maximum)
+        self.timeline_scroll.setPageStep(max(1, self.shorts_timeline.width() - self.shorts_timeline.LEFT_MARGIN))
+        self.timeline_scroll.setValue(current)
+        self.timeline_scroll.setVisible(maximum > 0)
+        self.timeline_scroll.blockSignals(False)
+
+    def _timeline_playhead_moved(self, seconds: float) -> None:
+        self.player.setPosition(round(self._config.output_to_source_time(seconds) * 1000))
+
+    def _select_timeline_event(self, event_id: str) -> None:
+        self._selected_event_id = event_id
+        self.shorts_timeline.set_selected(event_id)
+        event = self._find_event(event_id)
+        if event is not None:
+            self.player.setPosition(round(self._config.output_to_source_time(event.start_time) * 1000))
+
+    def _timeline_event_changed(self, event_id: str, start: float, duration: float) -> None:
+        event = self._find_event(event_id)
+        if event is None:
+            return
+        event.start_time = start
+        if hasattr(event, "duration"):
+            event.duration = min(duration, 5.0 if isinstance(event, ShortsEffect) else 120.0)
+        self._refresh_events()
+        self.config_changed.emit(self._config)
+        self.status_changed.emit(f"Timeline item moved to {start:.2f}s.")
 
     def _update_overlay_count(self) -> None:
         self.overlay_count.setText(f"{len(self._config.overlays)} overlay(s) added")
@@ -561,7 +786,7 @@ class ShortsPage(QWidget):
         checks = self.readiness_checks
         values = self._config.model_dump()
         values.update({
-            "input_path": self.source_edit.text(), "output_path": self.output_edit.text(), "start_time": self.trim_start.value(), "end_time": self.trim_end.value(),
+            "input_path": self.source_edit.text(), "output_path": self._output_path, "start_time": self.trim_start.value(), "end_time": self.trim_end.value(),
             "resolution": self.resolution_combo.currentText(), "fps": int(self.fps_combo.currentText()), "layout_mode": self.layout_combo.currentText(), "show_safe_area": self.safe_check.isChecked(),
             "hook_enabled": self.hook_check.isChecked(), "hook_duration": self.hook_duration.value(), "hook_strength": self.hook_strength.currentText(), "auto_visuals": self.visual_check.isChecked(), "visual_frequency": self.visual_frequency.currentText(), "preset": self.preset_combo.currentText(),
             "captions": captions.model_dump(), "voiceover_path": self.voice_edit.text(), "voiceover_start": self.voice_start.value(), "voiceover_volume": self.voice_volume.value() / 100.0, "source_volume": self.source_volume.value() / 100.0, "ducking_enabled": self.duck_check.isChecked(), "voiceover_fade_in": self.voice_fade_in.value(), "voiceover_fade_out": self.voice_fade_out.value(),
@@ -572,7 +797,8 @@ class ShortsPage(QWidget):
 
     def set_config(self, config: ShortsRenderConfig) -> None:
         self._config = config.model_copy(deep=True)
-        self.source_edit.setText(config.input_path); self.output_edit.setText(config.output_path)
+        self.source_edit.setText(config.input_path); self._output_path = config.output_path
+        self.output_edit.setText(self._output_path)
         self.trim_start.setValue(config.start_time); self.trim_end.setMaximum(max(config.source_duration, config.end_time, 1.0)); self.trim_end.setValue(config.end_time)
         self.resolution_combo.setCurrentText(config.resolution); self.layout_combo.setCurrentText(config.layout_mode); self.fps_combo.setCurrentText(str(config.fps)); self.safe_check.setChecked(config.show_safe_area)
         self.hook_check.setChecked(config.hook_enabled); self.hook_duration.setValue(config.hook_duration); self.hook_strength.setCurrentText(config.hook_strength); self.visual_check.setChecked(config.auto_visuals); self.visual_frequency.setCurrentText(config.visual_frequency); self.preset_combo.setCurrentText(config.preset)
@@ -590,8 +816,6 @@ class ShortsPage(QWidget):
 
     def _load_global_defaults(self) -> None:
         settings = QSettings("PersonalVideoEditor", "ShortsStudio")
-        output_dir = settings.value("last_output_dir", "")
-        if output_dir and not self.output_edit.text(): self.output_edit.setPlaceholderText(str(output_dir))
         caption_style = str(settings.value("caption_style", "Bold Shorts"))
         self.caption_style.setCurrentText(caption_style)
         default_cta = Path(str(settings.value("default_cta", "")))
@@ -599,37 +823,59 @@ class ShortsPage(QWidget):
             self._config.overlays.append(ShortsOverlay(kind="cta", path=str(default_cta), start_time=7.0, duration=3.0, position="Bottom Center", scale=0.38, chroma_key=default_cta.suffix.lower() in {".mp4", ".mov", ".webm"}))
             self._update_overlay_count(); self._refresh_events()
 
-    def _choose_output(self) -> None:
-        suggested = self.output_edit.text() or (str(self._config.suggested_output_path()) if self._config.suggested_output_path() else "short.mp4")
+    def _choose_output(self) -> bool:
+        suggested = self._output_path or (str(self._config.suggested_output_path()) if self._config.suggested_output_path() else "short.mp4")
         path, _ = QFileDialog.getSaveFileName(self, "Export Short", suggested, "MP4 Video (*.mp4)")
         if path:
             if not path.lower().endswith(".mp4"): path += ".mp4"
-            self.output_edit.setText(path); QSettings("PersonalVideoEditor", "ShortsStudio").setValue("last_output_dir", str(Path(path).parent))
+            self._output_path = path
+            self.output_edit.setText(path)
+            QSettings("PersonalVideoEditor", "ShortsStudio").setValue("last_output_dir", str(Path(path).parent))
+            return True
+        return False
 
     def _export(self) -> None:
         if self.ffmpeg_path is None: QMessageBox.warning(self, "FFmpeg Not Found", "FFmpeg was not found. Install FFmpeg and restart the application."); return
-        if not self.output_edit.text(): self._choose_output()
-        if not self.output_edit.text(): return
+        # Always ask where to save first. Choosing a filename and pressing Save
+        # in the dialog confirms the destination and immediately starts export.
+        if not self._choose_output(): return
         try: config = self.to_config()
         except ValueError as exc: QMessageBox.warning(self, "Cannot Export Short", str(exc)); return
-        self.export_btn.setEnabled(False); self.cancel_btn.setEnabled(True); self.progress.setValue(0); self.stage_label.setText("Starting render...")
+        self.export_btn.setEnabled(False); self.export_btn.setText("EXPORTING...")
+        self.export_progress_bar.setValue(0)
+        self.export_progress_label.setText("Starting export...")
+        self.export_progress_container.show()
+        self.status_changed.emit("Starting Short export...")
         self._render_worker = ShortsRenderWorker(self.ffmpeg_path, config)
-        self._render_worker.progress.connect(lambda value: self.progress.setValue(round(value * 100)))
-        self._render_worker.stage.connect(self.stage_label.setText); self._render_worker.log.connect(lambda line: self.status_changed.emit(line[-160:]))
+        self._render_worker.progress.connect(self._render_progress)
+        self._render_worker.stage.connect(self._render_stage); self._render_worker.log.connect(lambda line: self.status_changed.emit(line[-160:]))
         self._render_worker.finished_ok.connect(self._render_finished); self._render_worker.failed.connect(self._render_failed); self._render_worker.start()
 
+    def _render_progress(self, value: float) -> None:
+        percent = max(0, min(100, round(value * 100)))
+        self.export_progress_bar.setValue(percent)
+        self.status_changed.emit(f"Exporting Short... {percent}%")
+
+    def _render_stage(self, stage: str) -> None:
+        self.export_progress_label.setText(stage)
+        self.status_changed.emit(stage)
+
     def _render_finished(self, output: str) -> None:
-        self.export_btn.setEnabled(True); self.cancel_btn.setEnabled(False); self.progress.setValue(100); self.stage_label.setText(f"Completed: {output}")
+        self.export_btn.setEnabled(True); self.export_btn.setText("EXPORT")
+        self.export_progress_bar.setValue(100)
+        self.export_progress_label.setText("Export complete")
         self.player.setSource(QUrl.fromLocalFile(output)); self.status_changed.emit(f"Short exported: {output}")
         QMessageBox.information(self, "Short Exported", f"Your Short was created successfully:\n{output}")
+        self.export_progress_container.hide()
 
     def _render_failed(self, message: str) -> None:
-        self.export_btn.setEnabled(True); self.cancel_btn.setEnabled(False); self.stage_label.setText("Render failed")
+        self.export_btn.setEnabled(True); self.export_btn.setText("EXPORT")
+        self.export_progress_container.hide()
         QMessageBox.critical(self, "Short Render Failed", message)
 
     def cancel_render(self) -> None:
         if self._render_worker is not None and self._render_worker.isRunning(): self._render_worker.cancel(); self._render_worker.wait(3000)
-        self.export_btn.setEnabled(True); self.cancel_btn.setEnabled(False); self.stage_label.setText("Render cancelled")
+        self.export_btn.setEnabled(True); self.export_btn.setText("EXPORT"); self.export_progress_container.hide(); self.status_changed.emit("Short export cancelled")
 
     def shutdown(self) -> None:
         if self._render_worker is not None and self._render_worker.isRunning(): self._render_worker.cancel(); self._render_worker.wait(3000)

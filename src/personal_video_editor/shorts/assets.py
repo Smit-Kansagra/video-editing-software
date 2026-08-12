@@ -7,7 +7,15 @@ import shutil
 from pathlib import Path
 
 
-ASSET_CATEGORIES = ("Subscribe CTA", "Stickers", "SFX", "Music", "Fonts", "Other Overlays")
+ASSET_CATEGORIES = (
+    "Subscribe CTA",
+    "Stickers",
+    "B-Roll",
+    "SFX",
+    "Music",
+    "Fonts",
+    "Other Overlays",
+)
 
 
 class ShortsAssetManager:

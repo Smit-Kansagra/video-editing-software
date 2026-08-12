@@ -65,7 +65,10 @@ class ShortsRenderer:
         args = self.command(config)
         logger.info("Shorts render started: %s", config.output_path)
         logger.debug("FFmpeg Shorts command generated with %d arguments", len(args))
-        self.runner = FFmpegRunner(args)
+        # Pass the edited duration explicitly. Commands can contain multiple
+        # input-level ``-t`` options, so deriving it from the argument list can
+        # leave UI progress at zero on some Shorts configurations.
+        self.runner = FFmpegRunner(args, duration_seconds=config.duration)
         self.runner.run(on_progress=on_progress, on_log=on_log)
         output = Path(args[-1])
         logger.info("Shorts render completed: %s", output)

@@ -44,14 +44,17 @@ src/personal_video_editor/services/timeline_migration.py
 src/personal_video_editor/services/timeline_preview.py
 src/personal_video_editor/services/video_decoder.py
 src/personal_video_editor/shorts/__init__.py
+src/personal_video_editor/shorts/asset_catalog.py
 src/personal_video_editor/shorts/assets.py
 src/personal_video_editor/shorts/captions.py
 src/personal_video_editor/shorts/config.py
 src/personal_video_editor/shorts/filters.py
+src/personal_video_editor/shorts/pasted_plan.py
 src/personal_video_editor/shorts/presets.py
 src/personal_video_editor/shorts/renderer.py
 src/personal_video_editor/shorts/scene_detection.py
 src/personal_video_editor/ui/__init__.py
+src/personal_video_editor/ui/ai_edit_dialog.py
 src/personal_video_editor/ui/edit_plan_panel.py
 src/personal_video_editor/ui/export_dialog.py
 src/personal_video_editor/ui/main_window.py
@@ -59,6 +62,7 @@ src/personal_video_editor/ui/settings_dialog.py
 src/personal_video_editor/ui/sfx_library_dialog.py
 src/personal_video_editor/ui/shorts_asset_dialog.py
 src/personal_video_editor/ui/shorts_page.py
+src/personal_video_editor/ui/shorts_timeline.py
 src/personal_video_editor/ui/styles.py
 src/personal_video_editor/ui/timeline_widget.py
 src/personal_video_editor/ui/video_panel.py

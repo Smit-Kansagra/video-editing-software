@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from personal_video_editor.shorts.config import CaptionConfig, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
+from personal_video_editor.shorts.config import CaptionConfig, ShortsKeepSegment, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
 from personal_video_editor.shorts.renderer import ShortsRenderer
 
 
@@ -93,3 +93,40 @@ def test_combined_captions_sticker_chroma_voice_ducking_and_sfx(tmp_path: Path) 
     )
     ShortsRenderer(Path(ffmpeg)).render(config)
     assert output.is_file() and output.stat().st_size > 10_000
+
+
+@pytest.mark.integration
+def test_automated_keep_segments_render_as_one_short_with_continuous_audio(tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/ffprobe are not installed")
+    source = tmp_path / "long take.mp4"
+    output = tmp_path / "jump cut short.mp4"
+    subprocess.run([
+        ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "3",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", str(source),
+    ], check=True, capture_output=True)
+    config = ShortsRenderConfig(
+        input_path=str(source),
+        output_path=str(output),
+        source_duration=3.0,
+        end_time=3.0,
+        resolution="720x1280",
+        hook_enabled=False,
+        audio_enhancement="Off",
+        keep_segments=[
+            ShortsKeepSegment(source_start=0.2, source_end=0.8),
+            ShortsKeepSegment(source_start=1.6, source_end=2.4),
+        ],
+    )
+    ShortsRenderer(Path(ffmpeg)).render(config)
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(output)],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    rendered_duration = float(json.loads(result.stdout)["format"]["duration"])
+    assert output.is_file() and output.stat().st_size > 10_000
+    assert 1.25 <= rendered_duration <= 1.55

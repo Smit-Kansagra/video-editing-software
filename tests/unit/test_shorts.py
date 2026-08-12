@@ -6,7 +6,7 @@ import pytest
 
 from personal_video_editor.models.project import Project
 from personal_video_editor.services.project_manager import ProjectManager
-from personal_video_editor.shorts.config import CaptionConfig, ShortsEffect, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
+from personal_video_editor.shorts.config import CaptionConfig, ShortsEffect, ShortsKeepSegment, ShortsOverlay, ShortsRenderConfig, ShortsSFXEvent
 from personal_video_editor.shorts.filters import build_shorts_command
 from personal_video_editor.shorts.presets import generate_smart_edit
 from personal_video_editor.shorts.renderer import ShortsRenderer
@@ -144,6 +144,51 @@ def test_silent_source_gets_generated_audio_input(tmp_path: Path) -> None:
     args = command(base_config(tmp_path, source_has_audio=False))
     assert "anullsrc=channel_layout=stereo:sample_rate=48000" in args
     assert "[1:a]atrim" in graph(base_config(tmp_path, source_has_audio=False))
+
+
+def test_keep_segments_create_real_video_and_audio_jump_cuts(tmp_path: Path) -> None:
+    config = base_config(
+        tmp_path,
+        start_time=0,
+        end_time=10,
+        keep_segments=[
+            ShortsKeepSegment(source_start=0.5, source_end=2.0),
+            ShortsKeepSegment(source_start=4.0, source_end=6.5),
+        ],
+    )
+    args = command(config)
+    value = graph(config)
+    assert "-ss" not in args
+    assert "[0:v]trim=start=0.500:end=2.000" in value
+    assert "[0:v]trim=start=4.000:end=6.500" in value
+    assert "concat=n=2:v=1:a=0[cutvideo]" in value
+    assert "[0:a]atrim=start=0.500:end=2.000" in value
+    assert "concat=n=2:v=0:a=1[cutaudio]" in value
+    assert args[args.index("-t") + 1] == "4.000"
+
+
+def test_keep_segment_time_mapping_uses_next_clip_at_cut_boundary(tmp_path: Path) -> None:
+    config = base_config(
+        tmp_path,
+        start_time=0,
+        end_time=10,
+        keep_segments=[
+            ShortsKeepSegment(source_start=1.0, source_end=3.0),
+            ShortsKeepSegment(source_start=6.0, source_end=9.0),
+        ],
+    )
+    assert config.duration == 5.0
+    assert config.source_to_output_time(6.5) == 2.5
+    assert config.source_to_output_time(4.0) is None
+    assert config.output_to_source_time(2.0) == 6.0
+
+
+def test_broll_overlay_is_prepared_as_full_frame(tmp_path: Path) -> None:
+    broll = tmp_path / "context.mp4"; broll.write_bytes(b"video")
+    overlay = ShortsOverlay(kind="broll", path=str(broll), start_time=1, duration=2, scale=1)
+    value = graph(base_config(tmp_path, overlays=[overlay]))
+    assert "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920" in value
+    assert "between(t,1.000,3.000)" in value
 
 
 def test_shorts_worker_cancel_reaches_renderer(tmp_path: Path, monkeypatch) -> None:
